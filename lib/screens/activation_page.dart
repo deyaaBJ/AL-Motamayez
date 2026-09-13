@@ -1,7 +1,9 @@
+import 'dart:io';
 import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:motamayez/screens/auth/login.dart';
+import 'package:motamayez/screens/internet_connection_check_screen.dart';
 import 'package:motamayez/services/activation_service.dart';
 import 'package:motamayez/widgets/whatsapp_support_button.dart';
 
@@ -27,6 +29,8 @@ class _ActivationPageState extends State<ActivationPage> {
   bool _sendingRequest = false;
   bool _checkingStatus = false;
   bool _checkingServerActivation = false;
+  bool _initialServerCheckDone = false;
+  bool _hasInternet = true;
   bool _isAssignedCodeLocked = false;
   String? _error;
   String? _info;
@@ -116,6 +120,17 @@ class _ActivationPageState extends State<ActivationPage> {
       _info = widget.initialMessage;
     });
 
+    final hasInternet = await _hasInternetConnection();
+    if (!mounted) return;
+
+    setState(() {
+      _hasInternet = hasInternet;
+    });
+
+    if (!hasInternet) {
+      return;
+    }
+
     final activatedFromServer = await _checkServerActivationOnOpen();
     if (activatedFromServer) {
       return;
@@ -142,6 +157,7 @@ class _ActivationPageState extends State<ActivationPage> {
 
     setState(() {
       _checkingServerActivation = false;
+      _initialServerCheckDone = true;
     });
 
     if (result['success'] == true && result['activated'] == true) {
@@ -177,9 +193,21 @@ class _ActivationPageState extends State<ActivationPage> {
     }
 
     final status = result['status']?.toString();
-    if (result['success'] == false &&
-        status != 'offline' &&
-        status != 'endpoint_not_found') {
+    final shouldStayOnActivationPage =
+        status == 'offline' ||
+        status == 'endpoint_not_found' ||
+        status == 'not_activated' ||
+        status == 'expired' ||
+        status == 'revoked' ||
+        status == 'deactivated' ||
+        status == 'inactive' ||
+        status == 'disabled' ||
+        status == 'rejected' ||
+        status == 'device_changed' ||
+        status == 'multiple_devices_detected' ||
+        status == 'requires_manual_review';
+
+    if (result['success'] == false && !shouldStayOnActivationPage) {
       setState(() {
         _info = widget.initialMessage;
       });
@@ -221,6 +249,49 @@ class _ActivationPageState extends State<ActivationPage> {
       _codeController.clear();
       _isAssignedCodeLocked = false;
     });
+
+    final activationStatus = await _activationService
+        .checkDeviceActivationOnServer();
+    if (!mounted) return;
+
+    final serverActivated = activationStatus['success'] == true &&
+        activationStatus['activated'] == true;
+    final serverStatus = activationStatus['status']?.toString();
+    final isInactiveStatus = serverStatus == 'rejected' ||
+        serverStatus == 'deactivated' ||
+        serverStatus == 'revoked' ||
+        serverStatus == 'expired' ||
+        serverStatus == 'device_changed' ||
+        serverStatus == 'not_activated';
+
+    if (serverActivated) {
+      setState(() {
+        _sendingRequest = false;
+        _info = _messageOrDefault(
+          activationStatus['message'],
+          'هذا الجهاز مفعّل بالفعل.',
+        );
+      });
+      await _goToLogin();
+      return;
+    }
+
+    if (!isInactiveStatus &&
+        activationStatus['success'] == true &&
+        serverStatus != null &&
+        serverStatus.isNotEmpty &&
+        serverStatus != 'pending' &&
+        serverStatus != 'approved' &&
+        serverStatus != 'completed') {
+      setState(() {
+        _sendingRequest = false;
+        _error = _messageOrDefault(
+          activationStatus['message'],
+          'تعذر إرسال طلب تفعيل جديد قبل حسم حالة الطلب الحالي.',
+        );
+      });
+      return;
+    }
 
     final result = await _activationService.createActivationRequest();
 
@@ -417,10 +488,17 @@ class _ActivationPageState extends State<ActivationPage> {
 
     if (!mounted) return;
 
-    Navigator.of(context).pushAndRemoveUntil(
-      MaterialPageRoute(builder: (context) => const LoginScreen()),
-      (route) => false,
-    );
+    Navigator.of(context).pushNamedAndRemoveUntil('/login', (route) => false);
+  }
+
+  Future<bool> _hasInternetConnection() async {
+    try {
+      final uri = Uri.parse('https://google.com');
+      final result = await InternetAddress.lookup(uri.host);
+      return result.isNotEmpty;
+    } catch (_) {
+      return false;
+    }
   }
 
   String _statusText() {
@@ -465,6 +543,47 @@ class _ActivationPageState extends State<ActivationPage> {
 
   @override
   Widget build(BuildContext context) {
+    if (!_hasInternet) {
+      return InternetConnectionCheckScreen(
+        onRetry: () async {
+          final online = await _hasInternetConnection();
+          if (!mounted) return false;
+
+          if (online) {
+            setState(() {
+              _hasInternet = true;
+            });
+            await _initializeActivationState();
+            return true;
+          }
+
+          return false;
+        },
+        bannerText: 'لا يوجد اتصال بالإنترنت حالياً. سيتم فحص التفعيل عند عودة الاتصال.',
+      );
+    }
+
+    if (_checkingServerActivation && !_initialServerCheckDone) {
+      return Scaffold(
+        body: Center(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                const CircularProgressIndicator(),
+                const SizedBox(height: 16),
+                Text(
+                  widget.initialMessage ?? 'جاري فحص التفعيل من السيرفر...',
+                  textAlign: TextAlign.center,
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
     final canEnterCode =
         _requestStatus == 'approved' ||
         _requestStatus == 'completed' ||

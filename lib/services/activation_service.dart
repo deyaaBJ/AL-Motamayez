@@ -69,6 +69,13 @@ class ActivationService {
   static const String _activationBlockStatusKey = 'activation_block_status';
   static const String _activationBlockRecordedAtKey =
       'activation_block_recorded_at';
+  static const String _revalidationAnchorKey =
+      'license_revalidation_anchor_at';
+  static const String _revalidationAnchorVersionKey =
+      'license_revalidation_anchor_version';
+  static const String _serverScheduleVersion = '3';
+  static const String _firstServerRevalidationAnchorKey =
+      'license_first_server_revalidation_anchor_at';
 
   static final RegExp _temporaryActivationPattern = RegExp(
     r'^DAY-?(\d+)$',
@@ -123,6 +130,65 @@ class ActivationService {
     }
 
     return null;
+  }
+
+  String _resolveLicenseType(Map<String, dynamic>? cache) {
+    if (cache == null) return 'permanent';
+
+    String normalize(String? value) {
+      final type = value?.trim().toLowerCase();
+      if (type == null || type.isEmpty) return '';
+      if (type == 'temporary' || type == 'temp') return 'temporary';
+      if (RegExp(r'^day-?\d+$', caseSensitive: false).hasMatch(type)) {
+        return 'temporary';
+      }
+      if (type == 'permanent' || type == 'lifetime' || type == 'lifetime_license') {
+        return 'permanent';
+      }
+      return type;
+    }
+
+    final explicitType = cache['licenseType']?.toString().trim();
+    if (explicitType != null && explicitType.isNotEmpty) {
+      return normalize(explicitType);
+    }
+
+    final explicitActivationType = cache['activation_type']?.toString().trim();
+    if (explicitActivationType != null && explicitActivationType.isNotEmpty) {
+      return normalize(explicitActivationType);
+    }
+
+    final serverType = cache['type']?.toString().trim();
+    if (serverType != null && serverType.isNotEmpty) {
+      return normalize(serverType);
+    }
+
+    final expiresAt = cache['expiresAt']?.toString().trim();
+    if (expiresAt != null && expiresAt.isNotEmpty) {
+      return 'temporary';
+    }
+
+    return 'permanent';
+  }
+
+  String _resolveLicenseTypeFromActivation(
+    Map<String, dynamic> activationData,
+  ) {
+    final explicitType =
+        activationData['type']?.toString().trim() ??
+        activationData['activation_type']?.toString().trim();
+    if (explicitType != null && explicitType.isNotEmpty) {
+      return _resolveLicenseType({
+        'licenseType': explicitType,
+      });
+    }
+
+    return _resolveLicenseType({
+      'licenseType': activationData['licenseType'],
+      'activation_type': activationData['activation_type'],
+      'type': activationData['type'],
+      'expiresAt': activationData['expiresAt'],
+    });
   }
 
   Map<String, dynamic>? _extractRequestData(Map<String, dynamic> data) {
@@ -411,6 +477,47 @@ class ActivationService {
     return _storage.readLicenseCache();
   }
 
+  Future<Map<String, dynamic>?> _stabilizeRevalidationAnchor(
+    Map<String, dynamic>? cache,
+  ) async {
+    if (cache == null) return null;
+    final prefs = await SharedPreferences.getInstance();
+    final firstServerAnchor = prefs.getString(_firstServerRevalidationAnchorKey);
+    final saved = prefs.getString(_revalidationAnchorKey);
+    final activatedAt = cache['activatedAt']?.toString();
+    // Version 1 could have persisted a token's `issuedAt` as the anchor.
+    // Migrate it once to the real locally stored activation timestamp.
+    final anchorVersion = prefs.getString(_revalidationAnchorVersionKey);
+    // Only migrate the pre-versioned/legacy value. Version 3 is the
+    // server-derived schedule and must never be overwritten at app startup.
+    final needsMigration = anchorVersion == null || anchorVersion == '1';
+    final anchor = firstServerAnchor != null && firstServerAnchor.isNotEmpty
+        ? firstServerAnchor
+        : needsMigration && activatedAt != null && activatedAt.isNotEmpty
+        ? activatedAt
+        : (saved != null && saved.isNotEmpty)
+        ? saved
+        : cache['revalidationAnchorAt']?.toString() ?? activatedAt;
+    if (anchor == null || anchor.isEmpty) return cache;
+    if (needsMigration || saved == null || saved.isEmpty) {
+      await prefs.setString(_revalidationAnchorKey, anchor);
+    }
+    if (needsMigration) {
+      await prefs.setString(_revalidationAnchorVersionKey, '2');
+    }
+    if (cache['revalidationAnchorAt']?.toString() == anchor) return cache;
+    final updated = Map<String, dynamic>.from(cache)
+      ..['revalidationAnchorAt'] = anchor;
+    await _persistCache(updated);
+    return updated;
+  }
+
+  Future<void> _saveRevalidationAnchor(String anchor) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_revalidationAnchorKey, anchor);
+    await prefs.setString(_revalidationAnchorVersionKey, '2');
+  }
+
   Future<Map<String, dynamic>?> _readSavedDatabaseFingerprint() {
     return _storage.readDatabaseFingerprint();
   }
@@ -430,7 +537,6 @@ class ActivationService {
       'name': p.basename(path),
       'size': bytes.length,
       'sha256': sha256.convert(bytes).toString(),
-      'modified': stat.modified.toIso8601String(),
     };
   }
 
@@ -445,12 +551,8 @@ class ActivationService {
     final currentHash = currentFingerprint['sha256']?.toString();
     final savedSize = savedFingerprint['size']?.toString();
     final currentSize = currentFingerprint['size']?.toString();
-    final savedModified = savedFingerprint['modified']?.toString();
-    final currentModified = currentFingerprint['modified']?.toString();
 
-    return savedHash != currentHash ||
-        savedSize != currentSize ||
-        savedModified != currentModified;
+    return savedHash != currentHash || savedSize != currentSize;
   }
 
   Future<String?> _readActivationBlockStatus() async {
@@ -487,31 +589,25 @@ class ActivationService {
     try {
       // أي حظر/رفض مسجّل من السيرفر يطغى على الكاش المحلي من أول خطوة،
       // حتى لو الكاش المحلي بيقول "valid".
-      final blockStatus = await _readActivationBlockStatus();
-      if (blockStatus != null) {
+      // Normalize/migrate the daily slot before *any* caller reads it. This
+      // includes the startup scheduler, which otherwise could briefly arm a
+      // timer using the old token-issued timestamp.
+      final savedState = await _stabilizeRevalidationAnchor(
+        await _storage.readLicenseCache(),
+      );
+      if (savedState == null) {
+        final blockStatus = await _readActivationBlockStatus();
         final blocked = _blockedActivationInfo(blockStatus);
         if (blocked != null) {
           return {...blocked, 'activation_type': 'permanent'};
         }
-      }
-
-      if (await _isDatabaseFingerprintChanged()) {
-        await clearActivation();
-        return {
-          'has_activation': false,
-          'activation_type': 'permanent',
-          'status': 'not_activated',
-          'signature_details': 'database_file_changed',
-        };
-      }
-
-      final savedState = await _storage.readLicenseCache();
-      if (savedState == null) {
         return {'has_activation': false, 'activation_type': 'permanent'};
       }
 
       final evaluationResult = await _evaluateLicenseState();
       final cache = evaluationResult['cache'] as Map<String, dynamic>?;
+      final evaluation =
+          evaluationResult['evaluation'] as LicenseEvaluationResult?;
 
       if (cache == null) {
         return {'has_activation': false, 'activation_type': 'permanent'};
@@ -525,11 +621,23 @@ class ActivationService {
 
       final result = {
         'has_activation': true,
+        'status': evaluation?.publicStatus ?? 'valid',
         'license_id': cache['licenseId'],
-        'activation_type': cache['licenseType'] ?? 'permanent',
+        'activation_type': _resolveLicenseType(cache),
+        'activated_at': cache['activatedAt']?.toString(),
+        'revalidation_anchor_at': cache['revalidationAnchorAt']?.toString(),
         'expires_at': expiresAt,
         'remaining_days': remainingDays,
+        'offline_grace_until':
+            evaluation?.offlineGraceUntil?.toIso8601String() ??
+            cache['offlineGraceUntil'],
+        'next_revalidation_at':
+            evaluation?.nextRevalidationAt?.toIso8601String() ??
+            _fallbackNextRevalidationAt(cache)?.toIso8601String(),
+        'allow_login': evaluation?.allowLogin ?? true,
+        'can_use_current_session': evaluation?.canUseCurrentSession ?? true,
       };
+      await _clearActivationBlockStatus();
       activationInfoChanged.value = Map<String, dynamic>.from(result);
       return result;
     } catch (_) {
@@ -538,15 +646,6 @@ class ActivationService {
   }
 
   Future<Map<String, dynamic>> _activationInfoFromLocalEvaluation() async {
-    if (await _isDatabaseFingerprintChanged()) {
-      await clearActivation();
-      return {
-        'has_activation': false,
-        'status': 'not_activated',
-        'signature_details': 'database_file_changed',
-      };
-    }
-
     final evaluationResult = await _evaluateLicenseState();
     final status = evaluationResult['status']?.toString() ?? 'not_activated';
     final cache = evaluationResult['cache'] as Map<String, dynamic>?;
@@ -567,13 +666,17 @@ class ActivationService {
       'has_activation': true,
       'status': evaluation?.publicStatus ?? status,
       'license_id': cache['licenseId'],
-      'activation_type': cache['licenseType'] ?? 'permanent',
+      'activation_type': _resolveLicenseType(cache),
+      'activated_at': cache['activatedAt']?.toString(),
+      'revalidation_anchor_at': cache['revalidationAnchorAt']?.toString(),
       'expires_at': expiresAt,
       'remaining_days': remainingDays,
       'offline_grace_until':
           evaluation?.offlineGraceUntil?.toIso8601String() ??
           cache['offlineGraceUntil'],
-      'next_revalidation_at': evaluation?.nextRevalidationAt?.toIso8601String(),
+      'next_revalidation_at':
+          evaluation?.nextRevalidationAt?.toIso8601String() ??
+          _fallbackNextRevalidationAt(cache)?.toIso8601String(),
       'signature_details':
           cache['failureReason']?.toString() ?? evaluation?.reason,
       'verification_status': evaluation?.verificationStatus.name ?? status,
@@ -596,6 +699,26 @@ class ActivationService {
   }) async {
     final now = DateTime.now();
     final nowIso = now.toIso8601String();
+    // The schedule is derived from the server's explicit revalidation
+    // deadline, never from the token's independently changing `issuedAt`.
+    final existingCache = await _readSavedLicenseState();
+    final prefs = await SharedPreferences.getInstance();
+    final firstServerAnchor = prefs.getString(_firstServerRevalidationAnchorKey);
+    final existingAnchor = prefs.getString(_revalidationAnchorKey);
+    final intervalSeconds =
+        int.tryParse(license['revalidationIntervalSeconds']?.toString() ?? '') ??
+        86400;
+    final serverRevalidateAfter = DateTime.tryParse(
+      claims['revalidateAfter']?.toString() ?? '',
+    );
+    // The API supplies the authoritative first daily deadline. Derive the
+    // activation slot from it exactly once, then keep that local slot fixed.
+    final useServerSchedule =
+        (firstServerAnchor == null || firstServerAnchor.isEmpty) &&
+        serverRevalidateAfter != null;
+    final serverActivationAt = serverRevalidateAfter
+        ?.subtract(Duration(seconds: intervalSeconds))
+        .toIso8601String();
     final licenseType =
         license['type']?.toString() ??
         claims['type']?.toString() ??
@@ -607,9 +730,22 @@ class ActivationService {
     final expiresAt =
         license['expiresAt']?.toString() ?? claims['expiresAt']?.toString();
     final activatedAt =
+        (useServerSchedule ? serverActivationAt : null) ??
+        existingCache?['activatedAt']?.toString() ??
         license['activatedAt']?.toString() ??
         claims['activatedAt']?.toString() ??
         nowIso;
+    // A slot is set once from the server deadline and remains immutable for
+    // the lifetime of this activation.
+    final revalidationAnchor =
+        useServerSchedule
+            ? serverActivationAt!
+            : firstServerAnchor != null && firstServerAnchor.isNotEmpty
+            ? firstServerAnchor
+            : existingAnchor == null || existingAnchor.isEmpty
+            ? (existingCache?['revalidationAnchorAt']?.toString() ??
+                  activatedAt)
+            : existingAnchor;
     final envelope = {
       'license': license,
       'token': licenseToken,
@@ -623,7 +759,7 @@ class ActivationService {
         claims['requestId']?.toString() ??
         claims['activationRequestId']?.toString();
 
-    await _storage.saveLicenseCache({
+    await _persistCache({
       'licenseBlob': jsonEncode(envelope),
       'licenseStatus': 'valid',
       'licenseToken': licenseToken,
@@ -640,6 +776,13 @@ class ActivationService {
         'activationRequestId': activationRequestId,
       if (expiresAt != null && expiresAt.isNotEmpty) 'expiresAt': expiresAt,
       'activatedAt': activatedAt,
+      // This is deliberately immutable after activation.  A validation or a
+      // new login must never move the daily validation slot.
+      'revalidationAnchorAt': revalidationAnchor,
+      if (claims['revalidateAfter'] != null)
+        'serverRevalidateAfter': claims['revalidateAfter']?.toString(),
+      if (claims['offlineGraceUntil'] != null)
+        'offlineGraceUntil': claims['offlineGraceUntil']?.toString(),
       'offlineGraceUntil':
           _stateManager
               .computeOfflineGraceUntil(now: now, licenseType: licenseType)
@@ -654,6 +797,17 @@ class ActivationService {
     });
 
     // تفعيل ناجح فعليًا => أي حظر/رفض قديم محفوظ يروح من هنا.
+    await prefs.setString(_revalidationAnchorKey, revalidationAnchor);
+    if (useServerSchedule) {
+      await prefs.setString(
+        _firstServerRevalidationAnchorKey,
+        revalidationAnchor,
+      );
+    }
+    await prefs.setString(
+      _revalidationAnchorVersionKey,
+      _serverScheduleVersion,
+    );
     await _clearActivationBlockStatus();
   }
 
@@ -760,8 +914,10 @@ class ActivationService {
         license['activatedAt']?.toString() ??
         claims['activatedAt']?.toString() ??
         now.toIso8601String();
+    repaired['revalidationAnchorAt'] =
+        repaired['revalidationAnchorAt'] ?? repaired['activatedAt'];
 
-    await _storage.saveLicenseCache(repaired);
+    await _persistCache(repaired);
     return repaired;
   }
 
@@ -807,9 +963,25 @@ class ActivationService {
         activationData['activationCode']?.toString() ??
         activationData['code']?.toString() ??
         '';
-    return _temporaryActivationPattern.hasMatch(code)
-        ? 'temporary'
-        : 'permanent';
+    if (_temporaryActivationPattern.hasMatch(code.trim())) {
+      return 'temporary';
+    }
+
+    final explicitType =
+        activationData['type']?.toString().trim() ??
+        activationData['activation_type']?.toString().trim() ??
+        activationData['licenseType']?.toString().trim();
+    if (explicitType != null && explicitType.isNotEmpty) {
+      final normalized = explicitType.toLowerCase();
+      if (normalized == 'temporary' || normalized == 'temp') {
+        return 'temporary';
+      }
+      if (RegExp(r'^day-?\d+$', caseSensitive: false).hasMatch(normalized)) {
+        return 'temporary';
+      }
+    }
+
+    return 'permanent';
   }
 
   int _calculateRemainingDays(String expiresAt) {
@@ -820,6 +992,37 @@ class ActivationService {
     if (remaining.inSeconds <= 0) return 0;
 
     return (remaining.inSeconds / Duration.secondsPerDay).ceil();
+  }
+
+  DateTime? _fallbackNextRevalidationAt(Map<String, dynamic>? cache) {
+    if (cache == null) return null;
+
+    final lastValidatedAt = DateTime.tryParse(
+      cache['lastValidationAt']?.toString() ??
+          cache['lastValidationTime']?.toString() ??
+          '',
+    );
+    if (lastValidatedAt == null) return null;
+
+    final licenseType = _resolveLicenseType(cache).toLowerCase();
+    final interval =
+        licenseType == 'temporary'
+            ? const Duration(days: 1)
+            : const Duration(days: 1);
+    final activatedAt = DateTime.tryParse(
+      cache['revalidationAnchorAt']?.toString() ??
+          cache['activatedAt']?.toString() ??
+          '',
+    );
+    if (activatedAt == null || lastValidatedAt.isBefore(activatedAt)) {
+      return lastValidatedAt.add(interval);
+    }
+    final elapsedIntervals =
+        lastValidatedAt.difference(activatedAt).inMicroseconds ~/
+        interval.inMicroseconds;
+    return activatedAt.add(
+      Duration(microseconds: (elapsedIntervals + 1) * interval.inMicroseconds),
+    );
   }
 
   Future<void> _persistCache(Map<String, dynamic> cache) {
@@ -902,12 +1105,15 @@ class ActivationService {
       'expiresAt': activationData['expiresAt']?.toString(),
       'activatedAt':
           activationData['activatedAt']?.toString() ?? now.toIso8601String(),
+      'revalidationAnchorAt':
+          activationData['activatedAt']?.toString() ?? now.toIso8601String(),
       'serverStatus': activationData['status']?.toString(),
       if (token != null && token.isNotEmpty) 'licenseToken': token,
       'tamperDetected': false,
     };
 
     await _persistCache(state);
+    await _saveRevalidationAnchor(state['revalidationAnchorAt'] as String);
     await _storage.saveDatabaseFingerprint(await _buildDatabaseFingerprint());
     await _storage.clearLegacySensitiveState();
     await _storage.clearPendingRequest();
@@ -955,12 +1161,15 @@ class ActivationService {
       'expiresAt': activationData['expiresAt']?.toString(),
       'activatedAt':
           activationData['activatedAt']?.toString() ?? now.toIso8601String(),
+      'revalidationAnchorAt':
+          activationData['activatedAt']?.toString() ?? now.toIso8601String(),
       'serverStatus': activationData['status']?.toString(),
       'licenseToken': token,
       'tamperDetected': false,
     };
 
     await _persistCache(state);
+    await _saveRevalidationAnchor(state['revalidationAnchorAt'] as String);
     await _storage.saveDatabaseFingerprint(await _buildDatabaseFingerprint());
     await _storage.clearLegacySensitiveState();
     await _storage.clearPendingRequest();
@@ -1100,46 +1309,6 @@ class ActivationService {
         'message': 'Unable to check device activation status.',
       };
     }
-  }
-
-  Future<Map<String, dynamic>?> _rejectIfServerDeviceIsInactive({
-    required String deviceId,
-    required String deviceFingerprint,
-  }) async {
-    final response = await _apiClient.getDeviceActivationStatus(
-      deviceId: deviceId,
-      deviceFingerprint: deviceFingerprint,
-    );
-    final statusCode = response['statusCode'] as int;
-    final data = response['body'] as Map<String, dynamic>;
-    final responseData = _mapValue(data['data']);
-    final request = _extractRequestData(data);
-    final status =
-        _firstTextValue(responseData, ['status', 'licenseStatus']) ??
-        _extractRequestStatus(data, request, fallback: 'not_activated');
-    final activated = _isServerActivated(data, responseData, status);
-
-    if (statusCode == 404) return null;
-
-    if (!activated && _shouldClearLocalActivationForServerStatus(status)) {
-      await clearActivation();
-      return {
-        'has_activation': false,
-        'status': 'not_activated',
-        'signature_details': status,
-      };
-    }
-
-    if (statusCode != 200 || data['success'] == false || !activated) {
-      return null;
-    }
-
-    await _saveServerActivationResponse(
-      data: data,
-      deviceId: deviceId,
-      deviceFingerprint: deviceFingerprint,
-    );
-    return null;
   }
 
   Future<Map<String, dynamic>> createActivationRequest() async {
@@ -1474,6 +1643,8 @@ class ActivationService {
             'expiresAt': activation['expiresAt']?.toString(),
             'activatedAt':
                 activation['activatedAt']?.toString() ?? now.toIso8601String(),
+            'revalidationAnchorAt':
+                activation['activatedAt']?.toString() ?? now.toIso8601String(),
             'serverStatus': activation['status']?.toString(),
             'tamperDetected': false,
           };
@@ -1543,6 +1714,11 @@ class ActivationService {
       await _storage.clearPendingRequest();
       await prefs.remove(_criticalOperationDepthKey);
       await prefs.remove(_sessionStartedAtKey);
+      // A later, genuinely new activation needs its own first-activation
+      // slot; retaining this would incorrectly reuse the old license's time.
+      await prefs.remove(_revalidationAnchorKey);
+      await prefs.remove(_revalidationAnchorVersionKey);
+      await prefs.remove(_firstServerRevalidationAnchorKey);
       activationInfoChanged.value = <String, dynamic>{
         'has_activation': false,
         'status': 'not_activated',
@@ -1555,28 +1731,16 @@ class ActivationService {
   }) async {
     Map<String, dynamic>? savedState;
     try {
-      // فحص الحظر أولاً: لو السيرفر سبق وقال "مرفوض/غير مفعّل" بأي
-      // نقطة سابقة، هذا القرار يبقى ساري بغض النظر عن أي كاش محلي
-      // "valid" قديم.
-      final blockStatus = await _readActivationBlockStatus();
-      if (blockStatus != null) {
-        final blocked = _blockedActivationInfo(blockStatus);
-        if (blocked != null) {
-          return blocked;
-        }
-      }
-
-      if (await _isDatabaseFingerprintChanged()) {
-        await clearActivation();
-        return {
-          'has_activation': false,
-          'status': 'not_activated',
-          'signature_details': 'database_file_changed',
-        };
-      }
-
+      // A scheduled check must reach the server. Local block/evaluation data
+      // may be used for passive startup only, never as its final decision.
       savedState = await _readSavedLicenseState();
+      savedState = await _stabilizeRevalidationAnchor(savedState);
       savedState = await _repairServerTokenCache(savedState);
+      if (!forceServerValidation && savedState == null) {
+        final blockStatus = await _readActivationBlockStatus();
+        final blocked = _blockedActivationInfo(blockStatus);
+        if (blocked != null) return blocked;
+      }
       final savedToken = _licenseTokenFromCache(savedState);
       if (savedToken == null) {
         return _activationInfoFromLocalEvaluation();
@@ -1607,22 +1771,33 @@ class ActivationService {
         };
       }
 
-      final inactiveRequestState = await _rejectIfSavedRequestIsInactive(
-        savedState: savedState,
-        deviceId: savedDeviceId,
-      );
-      if (inactiveRequestState != null) {
-        return inactiveRequestState;
+      // The device-status endpoint is the server's current source of truth
+      // for this deployment. It is also the endpoint used by the activation
+      // screen, whereas license/validate currently rejects issued tokens with
+      // 401. Use the same authoritative status check for startup and daily
+      // revalidation.
+      final serverStatus = await checkDeviceActivationOnServer();
+      if (serverStatus['success'] == true &&
+          serverStatus['activated'] == true) {
+        final localInfo = await _activationInfoFromLocalEvaluation();
+        return {
+          ...localInfo,
+          'server_validated': true,
+        };
+      }
+      if (serverStatus['status']?.toString() == 'not_activated') {
+        return {
+          'has_activation': false,
+          'status': 'not_activated',
+          'signature_details': serverStatus['message']?.toString(),
+        };
       }
 
-      final inactiveServerState = await _rejectIfServerDeviceIsInactive(
-        deviceId: savedDeviceId,
-        deviceFingerprint: savedDeviceFingerprint,
-      );
-      if (inactiveServerState != null) {
-        return inactiveServerState;
-      }
-
+      // The token-validation endpoint is authoritative for an existing
+      // activation. Request/device status endpoints are used by the
+      // activation UI, but may not yet reflect a newly issued token; they
+      // must not erase a valid local license before token validation gets a
+      // chance to run.
       final validation = await _apiClient.validateLicense(
         licenseToken: savedToken,
         deviceId: savedDeviceId,
@@ -1632,9 +1807,18 @@ class ActivationService {
       final statusCode = validation['statusCode'] as int;
       final body = validation['body'] as Map<String, dynamic>;
       final responseData = _mapValue(body['data']);
-      final isValid = responseData?['valid'] == true;
+      final validationStatus = _firstTextValue(
+        responseData,
+        ['status', 'licenseStatus'],
+      ) ?? _firstTextValue(body, ['status', 'licenseStatus']);
+      // Backend versions may report a successful validation by status rather
+      // than a boolean `valid` field. Treat both response shapes as valid.
+      final isValid =
+          responseData?['valid'] == true ||
+          body['valid'] == true ||
+          _isActiveServerStatus(validationStatus);
 
-      if (statusCode != 200 || body['success'] != true || !isValid) {
+      if (statusCode != 200 || body['success'] == false || !isValid) {
         await clearActivation();
         return {
           'has_activation': false,
@@ -1661,14 +1845,28 @@ class ActivationService {
       }
       updatedState['deviceId'] = savedDeviceId;
       updatedState['deviceFingerprint'] = savedDeviceFingerprint;
-      updatedState['lastValidationTime'] = DateTime.now().toIso8601String();
+      final validatedAt = DateTime.now().toUtc().toIso8601String();
+      updatedState['lastValidationTime'] = validatedAt;
+      updatedState['lastValidationAt'] = validatedAt;
+      updatedState['lastKnownServerTime'] = validatedAt;
+      updatedState['offlineGraceUntil'] =
+          _stateManager
+              .computeOfflineGraceUntil(
+                now: DateTime.parse(validatedAt),
+                licenseType: _resolveLicenseType(updatedState),
+              )
+              .toIso8601String();
       updatedState['licenseStatus'] = 'valid';
-      await _storage.saveLicenseCache(updatedState);
+      await _persistCache(updatedState);
       await _clearActivationBlockStatus();
       activationInfoChanged.value = {
         'has_activation': true,
         'status': 'valid',
-        'activation_type': claims?['type']?.toString() ?? 'permanent',
+        'activation_type': _resolveLicenseTypeFromActivation({
+          'type': claims?['type'],
+          'expiresAt': updatedState['expiresAt'],
+          'licenseType': updatedState['licenseType'],
+        }),
         'license_id': claims?['licenseId']?.toString(),
         'expires_at': updatedState['expiresAt']?.toString(),
         'remaining_days':
@@ -1680,8 +1878,18 @@ class ActivationService {
       return {
         'has_activation': true,
         'status': 'valid',
-        'activation_type': claims?['type']?.toString() ?? 'permanent',
+        // This distinguishes a real server response from a local fallback
+        // after a transport failure. Scheduled checks must never accept the
+        // latter as success.
+        'server_validated': true,
+        'activation_type': _resolveLicenseTypeFromActivation({
+          'type': claims?['type'],
+          'expiresAt': updatedState['expiresAt'],
+          'licenseType': updatedState['licenseType'],
+        }),
         'license_id': claims?['licenseId']?.toString(),
+        'next_revalidation_at':
+            _fallbackNextRevalidationAt(updatedState)?.toIso8601String(),
         'signature_details': responseData?['status']?.toString(),
         'allow_login': true,
         'can_use_current_session': true,
@@ -1739,7 +1947,7 @@ class ActivationService {
           'has_activation': true,
           'status': evaluation?.publicStatus ?? status,
           'license_id': cache['licenseId'],
-          'activation_type': cache['licenseType'] ?? 'permanent',
+          'activation_type': _resolveLicenseType(cache),
           'expires_at': expiresAt,
           'remaining_days': remainingDays,
           'offline_grace_until':
@@ -1762,6 +1970,77 @@ class ActivationService {
           'signature_details': 'license_check_failed',
         };
       }
+    }
+  }
+
+  Future<Map<String, dynamic>?> getServerActivationInfo() async {
+    try {
+      final savedState = await _readSavedLicenseState();
+      final savedDeviceId =
+          savedState?['deviceId']?.toString() ?? await getDeviceId();
+      final savedDeviceFingerprint =
+          savedState?['deviceFingerprint']?.toString() ??
+          await getDeviceFingerprint();
+
+      if (savedDeviceId == null ||
+          savedDeviceId.isEmpty ||
+          savedDeviceFingerprint == null ||
+          savedDeviceFingerprint.isEmpty) {
+        return null;
+      }
+
+      final response = await _apiClient.getDeviceActivationStatus(
+        deviceId: savedDeviceId,
+        deviceFingerprint: savedDeviceFingerprint,
+      );
+      final statusCode = response['statusCode'] as int;
+      final body = response['body'] as Map<String, dynamic>;
+      final responseData = _mapValue(body['data']) ?? body;
+      final status = responseData?['status']?.toString().trim().toLowerCase();
+      final activated =
+          body['activated'] == true ||
+          responseData?['activated'] == true ||
+          _isActiveServerStatus(status);
+
+      if (statusCode != 200 || body['success'] != true || !activated) {
+        return null;
+      }
+
+      final claims = _mapValue(responseData?['claims']);
+      final license = _mapValue(responseData?['license']);
+      final activationType =
+          responseData?['activation_type']?.toString().trim() ??
+          license?['type']?.toString().trim() ??
+          claims?['licenseType']?.toString().trim();
+      final expiresAt =
+          license?['expiresAt']?.toString() ?? claims?['expiresAt']?.toString();
+      final remainingDays =
+          expiresAt == null || expiresAt.isEmpty
+              ? null
+              : _calculateRemainingDays(expiresAt);
+
+      return {
+        'has_activation': true,
+        'status': status ?? 'active',
+        'activation_type':
+            activationType == null || activationType.isEmpty
+                ? null
+                : activationType,
+        'license_id':
+            license?['id']?.toString() ?? claims?['licenseId']?.toString(),
+        'expires_at': expiresAt,
+        'remaining_days': remainingDays,
+        'allow_login': true,
+        'can_use_current_session': true,
+      };
+    } catch (error, stackTrace) {
+      appLog(
+        'Server-only activation lookup failed.',
+        name: 'ActivationService',
+        error: error,
+        stackTrace: stackTrace,
+      );
+      return null;
     }
   }
 
@@ -1863,7 +2142,7 @@ class ActivationService {
       updated['deviceFingerprint'] = deviceFingerprint;
       updated['lastValidationTime'] = DateTime.now().toIso8601String();
       updated['licenseStatus'] = 'valid';
-      await _storage.saveLicenseCache(updated);
+      await _persistCache(updated);
       activationInfoChanged.value = {
         'has_activation': true,
         'status': 'valid',
@@ -1897,30 +2176,6 @@ class ActivationService {
         'message': 'تعذر إعادة التحقق من الترخيص.',
       };
     }
-
-    final info = await getActivationInfo();
-    if (await isInCriticalOperation()) {
-      return {
-        'success': false,
-        'status': 'deferred',
-        'message': 'تم تأجيل الفحص لأن هناك عملية حساسة جارية.',
-      };
-    }
-
-    if (info['status'] == 'valid' || info['status'] == 'grace_period') {
-      // TODO(server): call server-side token refresh here when the API exists.
-      return {
-        'success': true,
-        'status': 'skipped',
-        'message': 'لا يوجد endpoint لإعادة التحقق حتى الآن.',
-      };
-    }
-
-    return {
-      'success': false,
-      'status': info['status'],
-      'message': 'يتطلب الترخيص إعادة تحقق عبر الإنترنت.',
-    };
   }
 
   Future<Map<String, dynamic>?> getSavedPendingRequest() {

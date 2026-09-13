@@ -59,7 +59,10 @@ class LicenseStorage {
   }
 
   Future<void> saveDatabaseFingerprint(Map<String, dynamic> fingerprint) async {
-    await _writeProtectedValue(_databaseFingerprintKey, jsonEncode(fingerprint));
+    await _writeProtectedValue(
+      _databaseFingerprintKey,
+      jsonEncode(fingerprint),
+    );
   }
 
   Future<Map<String, dynamic>?> readDatabaseFingerprint() async {
@@ -248,10 +251,10 @@ class LicenseStorage {
       final appData = Platform.environment['APPDATA'];
       if (appData == null || appData.isEmpty) return;
 
-      final storageDir = Directory(
-        '$appData\\com.example\\motamayez',
+      final storageDir = Directory('$appData\\com.example\\motamayez');
+      final storageFile = File(
+        '${storageDir.path}\\flutter_secure_storage.dat',
       );
-      final storageFile = File('${storageDir.path}\\flutter_secure_storage.dat');
 
       if (await storageFile.exists()) {
         await storageFile.delete();
@@ -296,10 +299,11 @@ class LicenseStorage {
 
   Future<void> _writeStatusSnapshot(Map<String, dynamic> state) async {
     try {
+      final licenseType = _resolveLicenseTypeFromState(state);
       final snapshot = <String, dynamic>{
         'has_activation': true,
         'status': state['licenseStatus']?.toString() ?? 'valid',
-        'activation_type': state['licenseType']?.toString() ?? 'permanent',
+        'activation_type': licenseType,
         'license_id': state['licenseId']?.toString(),
         'expires_at': state['expiresAt']?.toString(),
         'remaining_days':
@@ -307,12 +311,14 @@ class LicenseStorage {
                 ? null
                 : _estimateRemainingDays(state['expiresAt'].toString()),
         'offline_grace_until': state['offlineGraceUntil']?.toString(),
-        'next_revalidation_at': state['lastValidationAt']?.toString() == null
-            ? null
-            : _estimateNextRevalidationAt(
-              state['lastValidationAt'].toString(),
-              state['licenseType']?.toString() ?? 'permanent',
-            ),
+        'next_revalidation_at':
+            state['lastValidationAt']?.toString() == null
+                ? null
+                : _estimateNextRevalidationAt(
+                  state['lastValidationAt'].toString(),
+                  licenseType,
+                  state['activatedAt']?.toString(),
+                ),
         'signature_details': state['failureReason']?.toString(),
       };
       final prefs = await SharedPreferences.getInstance();
@@ -320,14 +326,82 @@ class LicenseStorage {
     } catch (_) {}
   }
 
-  String? _estimateNextRevalidationAt(String lastValidatedAt, String licenseType) {
-    final parsed = DateTime.tryParse(lastValidatedAt);
-    if (parsed == null) return null;
+  String? _estimateNextRevalidationAt(
+    String lastValidatedAt,
+    String licenseType,
+    String? activatedAt,
+  ) {
+    final lastValidated = DateTime.tryParse(lastValidatedAt);
+    if (lastValidated == null) return null;
     final interval =
         licenseType == 'temporary'
-            ? const Duration(hours: 24)
-            : const Duration(days: 5);
-    return parsed.add(interval).toIso8601String();
+            ? const Duration(days: 1)
+            : const Duration(days: 1);
+    final activation = DateTime.tryParse(activatedAt ?? '');
+    if (activation == null || lastValidated.isBefore(activation)) {
+      return lastValidated.add(interval).toIso8601String();
+    }
+    final elapsedIntervals =
+        lastValidated.difference(activation).inMicroseconds ~/
+        interval.inMicroseconds;
+    return activation
+        .add(
+          Duration(
+            microseconds: (elapsedIntervals + 1) * interval.inMicroseconds,
+          ),
+        )
+        .toIso8601String();
+  }
+
+  String _resolveLicenseTypeFromState(Map<String, dynamic> state) {
+    String normalize(String? value) {
+      final type = value?.trim().toLowerCase();
+      if (type == null || type.isEmpty) return '';
+      if (type == 'temporary' || type == 'temp') return 'temporary';
+      if (RegExp(r'^day-?\d+$', caseSensitive: false).hasMatch(type)) {
+        return 'temporary';
+      }
+      if (type == 'permanent' || type == 'lifetime' || type == 'lifetime_license') {
+        return 'permanent';
+      }
+      return type;
+    }
+
+    final explicitType = state['licenseType']?.toString().trim();
+    if (explicitType != null && explicitType.isNotEmpty) {
+      return normalize(explicitType);
+    }
+
+    final activationType = state['activation_type']?.toString().trim();
+    if (activationType != null && activationType.isNotEmpty) {
+      return normalize(activationType);
+    }
+
+    final serverType = state['type']?.toString().trim();
+    if (serverType != null && serverType.isNotEmpty) {
+      return normalize(serverType);
+    }
+
+    final expiresAt = state['expiresAt']?.toString().trim();
+    if (expiresAt != null && expiresAt.isNotEmpty) {
+      return 'temporary';
+    }
+
+    return 'permanent';
+  }
+
+  String _resolveLicenseType(String? explicitType, dynamic expiresAt) {
+    final type = explicitType?.trim();
+    if (type != null && type.isNotEmpty) {
+      return type.toLowerCase();
+    }
+
+    final expiryText = expiresAt?.toString().trim();
+    if (expiryText != null && expiryText.isNotEmpty) {
+      return 'temporary';
+    }
+
+    return 'permanent';
   }
 
   int? _estimateRemainingDays(String expiresAt) {

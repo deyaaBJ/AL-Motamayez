@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:motamayez/constant/constant.dart';
 import 'package:motamayez/providers/auth_provider.dart';
@@ -11,7 +10,7 @@ import 'package:motamayez/services/activation_service.dart';
 import 'package:motamayez/services/local_backup_service.dart';
 import 'package:motamayez/utils/app_logger.dart';
 
-class LicenseSessionGuard {
+class LicenseSessionGuard with WidgetsBindingObserver {
   LicenseSessionGuard._();
 
   static final LicenseSessionGuard instance = LicenseSessionGuard._();
@@ -22,7 +21,6 @@ class LicenseSessionGuard {
   Timer? _timer;
   Timer? _warningTimer;
   bool _checking = false;
-
   void start({
     required AuthProvider authProvider,
     required NavigatorState navigator,
@@ -40,6 +38,12 @@ class LicenseSessionGuard {
     _checking = false;
   }
 
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {}
+
+  @override
+  void didChangeViewFocus(dynamic event) {}
+
   Future<void> _scheduleNext({
     required AuthProvider authProvider,
     required NavigatorState navigator,
@@ -53,27 +57,55 @@ class LicenseSessionGuard {
       );
     } catch (error, stackTrace) {
       appLog(
-        'License session guard could not read activation info locally.',
+        'License session guard could not read the local schedule.',
         name: 'LicenseSessionGuard',
         error: error,
         stackTrace: stackTrace,
       );
-      info = await _activationService.getInitialActivationInfo();
+      // A missing local schedule means the next action is an immediate
+      // server check, not permission to keep using the current session.
+      info = <String, dynamic>{};
     }
     if (!authProvider.isLoggedIn) return;
 
     final status = info['status']?.toString();
-    if (status != null && status != 'valid' && status != 'grace_period') {
-      await _endSession(
-        authProvider: authProvider,
-        navigator: navigator,
-        info: info,
+    if (info['has_activation'] != true ||
+        (status != 'valid' && status != 'grace_period')) {
+      print(
+        '[LicenseSessionGuard] no valid activation; '
+        'no warning or validation timer will be scheduled. status: $status',
       );
       return;
     }
 
     final deadline = _nextImportantDeadline(info);
-    if (deadline == null) return;
+    print(
+      '[LicenseSessionGuard] stored next_revalidation_at: '
+      '${info['next_revalidation_at']} | '
+      'revalidation_anchor_at: ${info['revalidation_anchor_at']} | '
+      'deadline: ${deadline?.time} | '
+      'now: ${DateTime.now()}',
+    );
+    if (deadline == null) {
+      // Login must not trigger a server validation. If the local schedule is
+      // unavailable, use the temporary recheck interval as a safe fallback.
+      final licenseType = info['activation_type']?.toString().toLowerCase();
+      final interval =
+          licenseType == 'temporary'
+              ? const Duration(days: 1)
+              : const Duration(days: 1);
+      final fallbackDeadline = _LicenseSessionDeadline(
+        time: DateTime.now().add(interval),
+        type: _LicenseSessionDeadlineType.revalidation,
+      );
+      _scheduleWarning(deadline: fallbackDeadline, now: DateTime.now());
+      _timer = Timer(interval, () {
+        unawaited(
+          _handleDueTime(authProvider: authProvider, navigator: navigator),
+        );
+      });
+      return;
+    }
 
     final now = DateTime.now();
     final nextCheckAt = deadline.time;
@@ -85,6 +117,10 @@ class LicenseSessionGuard {
     _scheduleWarning(deadline: deadline, now: now);
 
     _timer = Timer(delay, () {
+      print(
+        '[LicenseSessionGuard] validation timer fired at ${DateTime.now()} '
+        'for deadline $nextCheckAt',
+      );
       unawaited(
         _handleDueTime(authProvider: authProvider, navigator: navigator),
       );
@@ -152,11 +188,13 @@ class LicenseSessionGuard {
   }
 
   void _showWarning(_LicenseSessionDeadline deadline) {
-    warning.value = LicenseSessionWarning(
-      title: deadline.warningTitle,
-      message: deadline.warningMessage,
-      deadline: deadline.time,
-    );
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      warning.value = LicenseSessionWarning(
+        title: deadline.warningTitle,
+        message: deadline.warningMessage,
+        deadline: deadline.time,
+      );
+    });
   }
 
   DateTime? _parseDate(dynamic value) {
@@ -171,6 +209,8 @@ class LicenseSessionGuard {
   }) async {
     if (_checking || !authProvider.isLoggedIn) return;
 
+    print('[LicenseSessionGuard] starting required server validation at ${DateTime.now()}');
+
     _checking = true;
     _warningTimer?.cancel();
     _warningTimer = null;
@@ -183,7 +223,8 @@ class LicenseSessionGuard {
         navigator.pushAndRemoveUntil(
           MaterialPageRoute(
             builder:
-                (_) => InternetConnectionCheckScreen(                  onRetry: () async {
+                (_) => InternetConnectionCheckScreen(
+                  onRetry: () async {
                     final retryHasInternet = await _hasInternetConnection();
                     if (!retryHasInternet) {
                       return false;
@@ -201,43 +242,45 @@ class LicenseSessionGuard {
         return;
       }
 
-      final localInfo = await _activationService.getActivationInfo(
-        forceServerValidation: false,
+      // Never accept the local cache as the result of a scheduled check.
+      // The server is the authority once the scheduled recheck deadline is reached.
+      final info = await _activationService.getActivationInfo(
+        forceServerValidation: true,
       );
-      if (!authProvider.isLoggedIn) return;
-
-      final expiresAt = _parseDate(localInfo['expires_at']);
-      if (expiresAt != null && !DateTime.now().isBefore(expiresAt)) {
-        await _endSession(
-          authProvider: authProvider,
-          navigator: navigator,
-          info: {
-            ...localInfo,
-            'status': 'expired',
-            'signature_details': 'license_expired',
-          },
-        );
-        return;
-      }
-
-      final nextRevalidationAt = _parseDate(localInfo['next_revalidation_at']);
-      final revalidationDue =
-          nextRevalidationAt != null &&
-          !DateTime.now().isBefore(nextRevalidationAt);
-
-      final info =
-          revalidationDue
-              ? await _activationService.getActivationInfo(
-                forceServerValidation: true,
-              )
-              : localInfo;
 
       if (!authProvider.isLoggedIn) return;
 
       final status = info['status']?.toString();
-      if (status == 'valid' || status == 'grace_period') {
+      if ((status == 'valid' || status == 'grace_period') &&
+          info['server_validated'] == true) {
         _checking = false;
         await _scheduleNext(authProvider: authProvider, navigator: navigator);
+        return;
+      }
+
+      // The service can return a local cache as a safe fallback after a
+      // transport error. At a due time that is not a successful check: require
+      // the connection screen instead of treating it as an invalid license.
+      if (status == 'valid' || status == 'grace_period') {
+        _checking = false;
+        if (!navigator.mounted) return;
+        navigator.pushAndRemoveUntil(
+          MaterialPageRoute(
+            builder:
+                (_) => InternetConnectionCheckScreen(
+                  onRetry: () async {
+                    final retryHasInternet = await _hasInternetConnection();
+                    if (!retryHasInternet) return false;
+                    await _handleDueTime(
+                      authProvider: authProvider,
+                      navigator: navigator,
+                    );
+                    return true;
+                  },
+                ),
+          ),
+          (route) => false,
+        );
         return;
       }
 
@@ -254,27 +297,14 @@ class LicenseSessionGuard {
         stackTrace: stackTrace,
       );
       _checking = false;
-      try {
-        final fallbackInfo =
-            await _activationService.getInitialActivationInfo();
-        final deadline = _nextImportantDeadline(fallbackInfo);
-        if (deadline != null) {
-          final now = DateTime.now();
-          _scheduleWarning(deadline: deadline, now: now);
-          final warningAt = deadline.time.subtract(_warningLeadTime);
-          final delay =
-              warningAt.isAfter(now)
-                  ? warningAt.difference(now)
-                  : const Duration(seconds: 1);
-          _timer = Timer(delay, () {
-            unawaited(
-              _handleDueTime(authProvider: authProvider, navigator: navigator),
-            );
-          });
-          return;
-        }
-      } catch (_) {}
-      await _scheduleNext(authProvider: authProvider, navigator: navigator);
+      await _endSession(
+        authProvider: authProvider,
+        navigator: navigator,
+        info: {
+          'status': 'error',
+          'signature_details': 'server_validation_failed',
+        },
+      );
     }
   }
 
@@ -309,7 +339,8 @@ class LicenseSessionGuard {
               initialMessage:
                   expired
                       ? 'انتهت مدة الاشتراك. يرجى إرسال طلب تجديد ثم إدخال كود التفعيل الجديد بعد الموافقة.'
-                      : reason ?? 'تحتاج عملية التفعيل إلى إعادة تحقق من السيرفر.',
+                      : reason ??
+                          'تحتاج عملية التفعيل إلى إعادة تحقق من السيرفر.',
               renewalMode: expired,
             ),
       ),
@@ -351,10 +382,10 @@ class _LicenseSessionDeadline {
   String get warningTitle {
     switch (type) {
       case _LicenseSessionDeadlineType.expiration:
-        return 'تنبيه الاشتراك';
+        return 'تنبيه موعد الفحص';
       case _LicenseSessionDeadlineType.revalidation:
       case _LicenseSessionDeadlineType.offlineGrace:
-        return 'تنبيه فحص الإنترنت';
+        return 'تنبيه موعد الفحص';
     }
   }
 
@@ -363,10 +394,9 @@ class _LicenseSessionDeadline {
       case _LicenseSessionDeadlineType.expiration:
         return 'باقي 5 دقائق على انتهاء الاشتراك. احفظ عملك وجهز التجديد.';
       case _LicenseSessionDeadlineType.revalidation:
-        return 'باقي 5 دقائق على فحص الإنترنت قبل التفعيل. تأكد من وجود اتصال حتى ننتقل للفحص في وقته.';
+        return 'باقي 5 دقائق على موعد الفحص القادم قبل التفعيل. تأكد من وجود اتصال إذا كان الفحص يحتاج الإنترنت.';
       case _LicenseSessionDeadlineType.offlineGrace:
-        return 'باقي 5 دقائق على فحص الإنترنت قبل التفعيل. إذا رجع الاتصال سيكمل الفحص تلقائيًا.';
+        return 'باقي 5 دقائق على موعد الفحص القادم قبل التفعيل. إذا رجع الاتصال سيكمل الفحص تلقائيًا.';
     }
   }
 }
-

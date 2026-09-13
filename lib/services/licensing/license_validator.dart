@@ -105,7 +105,9 @@ final class LicenseValidator {
 
     final type = classifyLicenseType(license);
     if (type == 'temporary') {
-      final expiresAt = DateTime.tryParse(license['expiresAt']?.toString() ?? '');
+      final expiresAt = DateTime.tryParse(
+        license['expiresAt']?.toString() ?? '',
+      );
       if (expiresAt == null) {
         return const LicenseValidationResult(
           isValid: false,
@@ -161,6 +163,13 @@ final class LicenseValidator {
   }
 
   String classifyLicenseType(Map<String, dynamic> activationData) {
+    final explicitType =
+        activationData['type']?.toString().trim() ??
+        activationData['licenseType']?.toString().trim();
+    if (explicitType != null && explicitType.isNotEmpty) {
+      return explicitType.toLowerCase();
+    }
+
     final code =
         activationData['activationCode']?.toString() ??
         activationData['code']?.toString() ??

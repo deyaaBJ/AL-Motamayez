@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:motamayez/services/license_session_guard.dart';
 
@@ -75,10 +77,52 @@ class _LicenseSessionWarningBannerState
   }
 }
 
-class _WarningSurface extends StatelessWidget {
+class _WarningSurface extends StatefulWidget {
   const _WarningSurface({required this.warning});
 
   final LicenseSessionWarning warning;
+
+  @override
+  State<_WarningSurface> createState() => _WarningSurfaceState();
+}
+
+class _WarningSurfaceState extends State<_WarningSurface> {
+  Timer? _countdownTimer;
+  late Duration _remaining;
+
+  @override
+  void initState() {
+    super.initState();
+    _updateRemaining();
+    _countdownTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted) _updateRemaining();
+    });
+  }
+
+  @override
+  void didUpdateWidget(covariant _WarningSurface oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.warning.deadline != widget.warning.deadline) {
+      _updateRemaining();
+    }
+  }
+
+  @override
+  void dispose() {
+    _countdownTimer?.cancel();
+    super.dispose();
+  }
+
+  void _updateRemaining() {
+    final remaining = widget.warning.deadline.difference(DateTime.now());
+    setState(() => _remaining = remaining.isNegative ? Duration.zero : remaining);
+  }
+
+  String get _countdownLabel {
+    final minutes = _remaining.inMinutes.remainder(60).toString().padLeft(2, '0');
+    final seconds = _remaining.inSeconds.remainder(60).toString().padLeft(2, '0');
+    return '$minutes:$seconds';
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -119,7 +163,7 @@ class _WarningSurface extends StatelessWidget {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        warning.title,
+                        widget.warning.title,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
@@ -130,7 +174,7 @@ class _WarningSurface extends StatelessWidget {
                       ),
                       const SizedBox(height: 6),
                       Text(
-                        warning.message,
+                        widget.warning.message,
                         maxLines: 3,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
@@ -138,6 +182,25 @@ class _WarningSurface extends StatelessWidget {
                           fontWeight: FontWeight.w600,
                           fontSize: 14,
                           height: 1.4,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 4,
+                        ),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFFFEDD5),
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: Text(
+                          'وقت الفحص المتبقي: $_countdownLabel',
+                          style: const TextStyle(
+                            color: Color(0xFF9A3412),
+                            fontSize: 13,
+                            fontWeight: FontWeight.w800,
+                          ),
                         ),
                       ),
                     ],

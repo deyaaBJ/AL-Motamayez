@@ -30,7 +30,6 @@ import 'providers/temporary_invoice_provider.dart';
 import 'providers/batch_provider.dart';
 import 'providers/opening_balance_provider.dart';
 import 'services/local_backup_service.dart';
-import 'services/update_service.dart';
 
 import 'screens/auth/login.dart';
 import 'screens/home.dart';
@@ -48,7 +47,6 @@ import 'screens/batches_screen.dart';
 import 'screens/opening_balance_screen.dart';
 import 'services/activation_service.dart';
 import 'package:intl/date_symbol_data_local.dart';
-import 'widgets/license_session_warning_banner.dart';
 
 final GlobalKey<NavigatorState> navigatorKey = GlobalKey<NavigatorState>();
 final RouteObserver<ModalRoute<void>> routeObserver =
@@ -148,63 +146,7 @@ class _MotamayezAppState extends State<MotamayezApp> with WindowListener {
     }
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       await context.read<LocalBackupService>().init();
-      unawaited(_checkForAppUpdate());
     });
-  }
-
-  Future<void> _checkForAppUpdate() async {
-    if (!Platform.isWindows) return;
-
-    try {
-      final info = await UpdateService().checkForUpdate();
-      if (!mounted || info == null || !info.hasUpdate) return;
-
-      final shouldUpdate = await showDialog<bool>(
-        context: navigatorKey.currentContext ?? context,
-        barrierDismissible: false,
-        builder: (dialogContext) {
-          return Directionality(
-            textDirection: TextDirection.rtl,
-            child: AlertDialog(
-              title: const Text('تحديث جديد متوفر'),
-              content: Text(
-                'يوجد إصدار أحدث للتطبيق.\n'
-                'الإصدار الحالي: ${info.currentVersion}\n'
-                'الإصدار الجديد: ${info.tagName}',
-              ),
-              actions: [
-                TextButton(
-                  onPressed: () => Navigator.of(dialogContext).pop(false),
-                  child: const Text('تحديث لاحقاً'),
-                ),
-                ElevatedButton(
-                  onPressed: () => Navigator.of(dialogContext).pop(true),
-                  child: const Text('تحديث الآن'),
-                ),
-              ],
-            ),
-          );
-        },
-      );
-
-      if (shouldUpdate == true) {
-        final messenger = ScaffoldMessenger.maybeOf(
-          navigatorKey.currentContext ?? context,
-        );
-        messenger?.showSnackBar(
-          const SnackBar(content: Text('جارٍ تنزيل التحديث وتثبيته...')),
-        );
-
-        final installed = await UpdateService().downloadAndInstall(info);
-        if (installed && mounted) {
-          Future.delayed(const Duration(seconds: 1), () {
-            exit(0);
-          });
-        }
-      }
-    } catch (_) {
-      // فشل التحديث لا يجب أن يمنع فتح التطبيق.
-    }
   }
 
   @override
@@ -235,24 +177,14 @@ class _MotamayezAppState extends State<MotamayezApp> with WindowListener {
       navigatorObservers: [routeObserver],
       debugShowCheckedModeBanner: false,
       title: 'المتميز',
+      builder: (context, child) {
+        return _ActivationWarningAppOverlay(child: child!);
+      },
       theme: ThemeData(
         primarySwatch: Colors.purple,
         fontFamily: 'Poppins',
         useMaterial3: true,
       ),
-      builder: (context, child) {
-        return Stack(
-          children: [
-            if (child != null) child,
-            const Positioned(
-              top: 0,
-              left: 0,
-              right: 0,
-              child: LicenseSessionWarningBanner(),
-            ),
-          ],
-        );
-      },
       home: const AppEntry(),
       routes: {
         '/login': (_) => const LoginScreen(),
@@ -288,7 +220,8 @@ class AppEntry extends StatefulWidget {
   State<AppEntry> createState() => _AppEntryState();
 }
 
-class _AppEntryState extends State<AppEntry> {
+class _AppEntryState extends State<AppEntry> with WidgetsBindingObserver {
+  static const bool _showActivationWarningPreview = false;
   late Future<Map<String, dynamic>> _activationCheck = Future.value({
     'status': 'loading',
   });
@@ -297,32 +230,106 @@ class _AppEntryState extends State<AppEntry> {
   DateTime? _warningDeadline;
   bool _lastKnownInternet = true;
   bool _requiresActivationCheckGate = false;
+  Timer? _activationWarningTimer;
   Timer? _activationDeadlineTimer;
+  int _activationPageSeed = DateTime.now().microsecondsSinceEpoch;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _bootstrapActivationFlow();
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _activationWarningTimer?.cancel();
     _activationDeadlineTimer?.cancel();
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(_refreshActivationGateOnResume());
+    }
   }
 
   Future<void> _bootstrapActivationFlow() async {
     final localInfo = await ActivationService().getInitialActivationInfo();
     if (!mounted) return;
-    _updateActivationWarning(localInfo);
-    _requiresActivationCheckGate = _needsActivationGate(localInfo);
+
     final hasInternet = await _hasInternetConnection();
     if (!mounted) return;
     _lastKnownInternet = hasInternet;
+    final activationDeadline = _activationDeadline(localInfo);
+    _requiresActivationCheckGate =
+        _needsActivationGate(localInfo) ||
+        (activationDeadline != null &&
+            !activationDeadline.isAfter(DateTime.now()));
+
+    if (hasInternet) {
+      // The server is authoritative at startup so a remotely deactivated
+      // device cannot enter using an old local license cache.  Do not arm a
+      // local timer first: this request may replace an old schedule with the
+      // one derived from the server's revalidateAfter value.
+      _activationCheck = _checkActivation(forceServerValidation: true);
+    } else {
+      _updateActivationWarning(localInfo);
+      _activationCheck = Future.value(_activationInfoForStartup(localInfo));
+    }
+    setState(() {});
+  }
+
+  Future<void> _refreshActivationGateOnResume() async {
+    final localInfo = await ActivationService().getInitialActivationInfo();
+    if (!mounted) return;
+
+    final deadline = _activationDeadline(localInfo);
+    if (deadline == null || deadline.isAfter(DateTime.now())) return;
+
+    final hasInternet = await _hasInternetConnection();
+    if (!mounted) return;
 
     setState(() {
-      _activationCheck = Future.value(_activationInfoForStartup(localInfo));
+      _lastKnownInternet = hasInternet;
+      _requiresActivationCheckGate = true;
+      if (hasInternet) {
+        _activationPageSeed = DateTime.now().microsecondsSinceEpoch;
+      }
     });
+
+    await _runScheduledActivationCheck();
+  }
+
+  DateTime? _activationDeadline(Map<String, dynamic> info) {
+    final status = info['status']?.toString();
+    final values = <DateTime>[];
+
+    final expiresAt = info['expires_at']?.toString();
+    final expires = expiresAt == null ? null : DateTime.tryParse(expiresAt);
+    if (expires != null) values.add(expires);
+
+    final nextRevalidationAt = info['next_revalidation_at']?.toString();
+    final nextRevalidation =
+        nextRevalidationAt == null
+            ? null
+            : DateTime.tryParse(nextRevalidationAt);
+    if (nextRevalidation != null) values.add(nextRevalidation);
+
+    if (status == 'grace_period') {
+      final offlineGraceUntil = info['offline_grace_until']?.toString();
+      final offlineGrace =
+          offlineGraceUntil == null
+              ? null
+              : DateTime.tryParse(offlineGraceUntil);
+      if (offlineGrace != null) values.add(offlineGrace);
+    }
+
+    if (values.isEmpty) return null;
+    values.sort();
+    return values.first;
   }
 
   bool _needsActivationGate(Map<String, dynamic> info) {
@@ -334,6 +341,8 @@ class _AppEntryState extends State<AppEntry> {
   }
 
   void _updateActivationWarning(Map<String, dynamic> info) {
+    _activationWarningTimer?.cancel();
+    _activationWarningTimer = null;
     _activationDeadlineTimer?.cancel();
     _activationDeadlineTimer = null;
 
@@ -350,24 +359,38 @@ class _AppEntryState extends State<AppEntry> {
           nextRevalidationAt == null
               ? null
               : DateTime.tryParse(nextRevalidationAt);
-      final offlineGraceUntil = info['offline_grace_until']?.toString();
-      final graceDeadline =
-          offlineGraceUntil == null
-              ? null
-              : DateTime.tryParse(offlineGraceUntil);
-      if (deadline == null ||
-          (graceDeadline != null && graceDeadline.isBefore(deadline))) {
-        deadline = graceDeadline;
+      // Offline grace is relevant only after the daily validation is due.
+      // For a valid license it is commonly the activation timestamp (and may
+      // already be in the past), so treating it as a deadline causes an
+      // immediate, erroneous validation.
+      if (status == 'grace_period') {
+        final offlineGraceUntil = info['offline_grace_until']?.toString();
+        final graceDeadline =
+            offlineGraceUntil == null
+                ? null
+                : DateTime.tryParse(offlineGraceUntil);
+        if (graceDeadline != null) deadline = graceDeadline;
       }
     }
 
     final warningAt =
-        deadline == null ? null : deadline.subtract(const Duration(minutes: 5));
+        deadline == null
+            ? null
+            : deadline.subtract(const Duration(minutes: 5));
+    print(
+      '[ActivationSchedule] stored next_revalidation_at: '
+      '${info['next_revalidation_at']} | activated_at: ${info['activated_at']} | '
+      'revalidation_anchor_at: ${info['revalidation_anchor_at']} | '
+      'expires_at: ${info['expires_at']} | '
+      'offline_grace_until: ${info['offline_grace_until']} | status: $status | '
+      'deadline: $deadline | warningAt: $warningAt | now: $now',
+    );
     final shouldShowWarning =
-        deadline != null &&
-        warningAt != null &&
-        !warningAt.isAfter(now) &&
-        deadline.isAfter(now);
+        _showActivationWarningPreview ||
+        (warningAt != null &&
+            !warningAt.isAfter(now) &&
+            deadline != null &&
+            deadline.isAfter(now));
 
     if (!mounted) return;
     setState(() {
@@ -375,26 +398,88 @@ class _AppEntryState extends State<AppEntry> {
       _showActivationWarning = shouldShowWarning;
       _activationWarningLabel =
           shouldShowWarning
-              ? 'تنبيه: متبقي 5 دقائق على فحص الإنترنت قبل التفعيل'
+              ? 'تنبيه: حان موعد الفحص، يلزم الاتصال بالإنترنت'
               : null;
     });
 
-    if (deadline != null && _activationDeadlineTimer == null) {
-      final delay =
-          warningAt != null && warningAt.isAfter(now)
-              ? warningAt.difference(now)
-              : const Duration(seconds: 1);
-      _activationDeadlineTimer = Timer(delay, () {
+    if (warningAt != null) {
+      final warningDelay =
+          warningAt.isAfter(now) ? warningAt.difference(now) : Duration.zero;
+      _activationWarningTimer = Timer(warningDelay, () {
+        print(
+          '[ActivationSchedule] warning timer fired at ${DateTime.now()} '
+          'for deadline $deadline',
+        );
         if (!mounted) return;
         setState(() {
-          _showActivationWarning = false;
-          _activationWarningLabel = null;
+          _showActivationWarning = true;
+          _activationWarningLabel =
+              'تنبيه: حان موعد الفحص، يلزم الاتصال بالإنترنت';
         });
-        _activationDeadlineTimer?.cancel();
-        _activationDeadlineTimer = null;
-        _activationCheck = _checkActivation(forceServerValidation: true);
       });
     }
+
+    if (deadline != null) {
+      final delay =
+          deadline.isAfter(now) ? deadline.difference(now) : Duration.zero;
+      _activationDeadlineTimer = Timer(delay, () {
+        print(
+          '[ActivationSchedule] validation timer fired at ${DateTime.now()} '
+          'for deadline $deadline',
+        );
+        unawaited(_runScheduledActivationCheck());
+      });
+    }
+  }
+
+  Future<void> _runScheduledActivationCheck() async {
+    print('[ActivationSchedule] starting required server validation at ${DateTime.now()}');
+    final hasInternet = await _hasInternetConnection();
+    if (!mounted) return;
+
+    if (!hasInternet) {
+      print('[ActivationSchedule] no internet at scheduled validation');
+      setState(() {
+        _lastKnownInternet = false;
+        _requiresActivationCheckGate = true;
+        _showActivationWarning = false;
+        _activationWarningLabel = null;
+      });
+      return;
+    }
+
+    setState(() {
+      _lastKnownInternet = true;
+      _requiresActivationCheckGate = true;
+      _activationPageSeed = DateTime.now().microsecondsSinceEpoch;
+      _showActivationWarning = false;
+      _activationWarningLabel = null;
+    });
+
+    final result = await _checkActivation(forceServerValidation: true);
+    print('[ActivationSchedule] server validation result: $result');
+    if (!mounted) return;
+
+    // A DNS lookup alone is not proof that the activation server was reached.
+    // Do not allow a cached "valid" result to pass a due scheduled check.
+    final status = result['status']?.toString();
+    if ((status == 'valid' || status == 'grace_period') &&
+        result['server_validated'] != true) {
+      setState(() {
+        _lastKnownInternet = false;
+        _requiresActivationCheckGate = true;
+      });
+      return;
+    }
+
+    setState(() {
+      _activationCheck = Future.value(result);
+      if (status == 'not_activated' ||
+          status == 'expired' ||
+          status == 'error') {
+        _activationPageSeed = DateTime.now().microsecondsSinceEpoch;
+      }
+    });
   }
 
   Map<String, dynamic> _offlineActivationResult(Map<String, dynamic> info) {
@@ -432,7 +517,11 @@ class _AppEntryState extends State<AppEntry> {
   Map<String, dynamic> _activationInfoForStartup(
     Map<String, dynamic> localInfo,
   ) {
-    final status = localInfo['status']?.toString();
+    final status =
+        localInfo['status']?.toString() ??
+        (localInfo['has_activation'] == true ? 'valid' : null);
+    final canUseCurrentSession = localInfo['can_use_current_session'] == true;
+    final allowLogin = localInfo['allow_login'] == true;
 
     if (status == 'valid' || status == 'grace_period') {
       return {
@@ -461,6 +550,8 @@ class _AppEntryState extends State<AppEntry> {
       return {
         'status': status,
         'message': localInfo['signature_details']?.toString(),
+        'can_use_current_session': canUseCurrentSession,
+        'allow_login': allowLogin,
       };
     }
 
@@ -483,6 +574,7 @@ class _AppEntryState extends State<AppEntry> {
 
     setState(() {
       _lastKnownInternet = true;
+      _activationPageSeed = DateTime.now().microsecondsSinceEpoch;
       _activationCheck = _checkActivation(forceServerValidation: true);
     });
     return true;
@@ -539,6 +631,7 @@ class _AppEntryState extends State<AppEntry> {
           _updateActivationWarning(info);
           return {
             'status': status,
+            'server_validated': info['server_validated'] == true,
             'activation_type': info['activation_type'],
             'remaining_days': info['remaining_days'],
             'message': signatureDetails ?? info['message']?.toString(),
@@ -587,38 +680,8 @@ class _AppEntryState extends State<AppEntry> {
           };
       }
     } catch (e) {
-      try {
-        final fallback = await ActivationService().getInitialActivationInfo();
-        _updateActivationWarning(fallback);
-        final fallbackStatus = fallback['status']?.toString();
-        if (fallbackStatus == 'valid' || fallbackStatus == 'grace_period') {
-          return {
-            'status': fallbackStatus,
-            'activation_type': fallback['activation_type'],
-            'remaining_days': fallback['remaining_days'],
-            'message': fallback['signature_details']?.toString(),
-          };
-        }
-
-        if (fallbackStatus == 'expired') {
-          return {
-            'status': 'expired',
-            'message':
-                'انتهت مدة الاشتراك. يرجى إرسال طلب تجديد ثم إدخال كود التفعيل الجديد بعد الموافقة.',
-          };
-        }
-
-        if (fallbackStatus == 'needs_revalidation' ||
-            fallbackStatus == 'session_only' ||
-            fallbackStatus == 'clock_tampering_detected' ||
-            fallbackStatus == 'runtime_suspicious') {
-          return {
-            'status': fallbackStatus,
-            'message': fallback['signature_details']?.toString(),
-          };
-        }
-      } catch (_) {}
-      return {'status': 'error', 'error': e.toString()};
+      final errorText = e.toString();
+      return {'status': 'error', 'error': errorText, 'offline': true};
     }
   }
 
@@ -653,26 +716,22 @@ class _AppEntryState extends State<AppEntry> {
                   return _buildErrorScreen(snapshot.error.toString());
                 }
 
-                final data = snapshot.data!;
-                final status = data['status'];
+                final data = snapshot.data ?? const <String, dynamic>{};
+                final status = data['status']?.toString();
 
                 switch (status) {
                   case 'valid':
                   case 'grace_period':
                     return const LoginScreen();
-
+                  case 'expired':
+                    return ActivationPage(
+                      initialMessage: data['message']?.toString(),
+                      renewalMode: true,
+                    );
                   case 'session_only':
                   case 'needs_revalidation':
                   case 'clock_tampering_detected':
                   case 'runtime_suspicious':
-                    return _lastKnownInternet
-                        ? ActivationPage(
-                          initialMessage: data['message']?.toString(),
-                        )
-                        : InternetConnectionCheckScreen(
-                          onRetry: _retryConnectivityAndActivation,
-                        );
-
                   case 'not_activated':
                     return _lastKnownInternet
                         ? ActivationPage(
@@ -681,13 +740,6 @@ class _AppEntryState extends State<AppEntry> {
                         : InternetConnectionCheckScreen(
                           onRetry: _retryConnectivityAndActivation,
                         );
-
-                  case 'expired':
-                    return ActivationPage(
-                      initialMessage: data['message']?.toString(),
-                      renewalMode: true,
-                    );
-
                   case 'error':
                     return _lastKnownInternet
                         ? ActivationPage(
@@ -698,30 +750,13 @@ class _AppEntryState extends State<AppEntry> {
                         : InternetConnectionCheckScreen(
                           onRetry: _retryConnectivityAndActivation,
                         );
-
                   default:
-                    return ActivationPage(
-                      initialMessage: data['message']?.toString(),
-                    );
+                    return _buildLoadingScreen();
                 }
               },
             );
 
-    return Stack(
-      children: [
-        content,
-        if (_showActivationWarning && _activationWarningLabel != null)
-          Positioned(
-            top: 12,
-            left: 16,
-            right: 16,
-            child: _ActivationWarningStrip(
-              label: _activationWarningLabel!,
-              deadline: _warningDeadline,
-            ),
-          ),
-      ],
-    );
+    return content;
   }
 
   Widget _buildLoadingScreen() {
@@ -778,11 +813,225 @@ class _AppEntryState extends State<AppEntry> {
   }
 }
 
-class _ActivationWarningStrip extends StatelessWidget {
+class _ActivationWarningAppOverlay extends StatefulWidget {
+  const _ActivationWarningAppOverlay({required this.child});
+
+  final Widget child;
+
+  @override
+  State<_ActivationWarningAppOverlay> createState() =>
+      _ActivationWarningAppOverlayState();
+}
+
+class _ActivationWarningAppOverlayState
+    extends State<_ActivationWarningAppOverlay> {
+  static const _label = 'تنبيه: حان موعد الفحص، يلزم الاتصال بالإنترنت';
+  Timer? _warningTimer;
+  Timer? _hideTimer;
+  bool _wasLoggedIn = false;
+  bool _showWarning = false;
+  DateTime? _warningDeadline;
+  final ValueNotifier<double> _horizontalOffset = ValueNotifier(0);
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final isLoggedIn = context.read<AuthProvider>().isLoggedIn;
+
+    if (isLoggedIn && !_wasLoggedIn) {
+      _wasLoggedIn = true;
+      _scheduleWarning();
+    } else if (!isLoggedIn && _wasLoggedIn) {
+      _wasLoggedIn = false;
+      _showWarning = false;
+      _warningTimer?.cancel();
+      _hideTimer?.cancel();
+      _warningTimer = null;
+      _hideTimer = null;
+    }
+  }
+
+  Future<void> _scheduleWarning() async {
+    _warningTimer?.cancel();
+    _hideTimer?.cancel();
+    if (mounted) setState(() => _showWarning = false);
+
+    final info = await ActivationService().getInitialActivationInfo();
+    if (!mounted || !context.read<AuthProvider>().isLoggedIn) return;
+
+    final deadline = _getWarningDeadline(info);
+    if (deadline == null) return;
+    _warningDeadline = deadline;
+
+    final now = DateTime.now();
+    final warningAt = deadline.subtract(const Duration(minutes: 5));
+    if (now.isBefore(warningAt)) {
+      _warningTimer = Timer(warningAt.difference(now), _showScheduledWarning);
+    } else if (now.isBefore(deadline)) {
+      _showScheduledWarning();
+    }
+
+    final hideDelay = deadline.difference(now);
+    if (!hideDelay.isNegative) {
+      _hideTimer = Timer(hideDelay, () {
+        if (!mounted) return;
+        setState(() {
+          _showWarning = false;
+          _warningDeadline = null;
+        });
+      });
+    }
+  }
+
+  void _showScheduledWarning() {
+    if (!mounted) return;
+    setState(() => _showWarning = true);
+  }
+
+  DateTime? _getWarningDeadline(Map<String, dynamic> info) {
+    final status = info['status']?.toString();
+    final dates = <DateTime>[];
+
+    final nextRevalidation = DateTime.tryParse(
+      info['next_revalidation_at']?.toString() ?? '',
+    );
+    if (nextRevalidation != null) dates.add(nextRevalidation);
+
+    final expiresAt = DateTime.tryParse(info['expires_at']?.toString() ?? '');
+    if (expiresAt != null) dates.add(expiresAt);
+
+    final offlineGrace = DateTime.tryParse(
+      info['offline_grace_until']?.toString() ?? '',
+    );
+    if (status == 'grace_period' && offlineGrace != null) {
+      dates.add(offlineGrace);
+    }
+
+    if (dates.isEmpty) return null;
+    dates.sort();
+    return dates.first;
+  }
+
+  @override
+  void dispose() {
+    _hideTimer?.cancel();
+    _horizontalOffset.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isLoggedIn = context.watch<AuthProvider>().isLoggedIn;
+    if (isLoggedIn && !_wasLoggedIn) {
+      _wasLoggedIn = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _scheduleWarning();
+      });
+    } else if (!isLoggedIn && _wasLoggedIn) {
+      _wasLoggedIn = false;
+      _showWarning = false;
+      _warningTimer?.cancel();
+      _hideTimer?.cancel();
+      _warningTimer = null;
+      _hideTimer = null;
+    }
+
+    return Stack(
+      children: [
+        widget.child,
+        if (isLoggedIn && _showWarning)
+          Positioned(
+            top: 12,
+            left: 16,
+            right: 16,
+            child: Align(
+              alignment: Alignment.topCenter,
+              child: ConstrainedBox(
+                constraints: BoxConstraints(maxWidth: 520),
+                child: MouseRegion(
+                  cursor: SystemMouseCursors.grab,
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onPanUpdate: (details) {
+                      final maxOffset =
+                          (MediaQuery.sizeOf(context).width - 64) / 2;
+                      final nextOffset =
+                          _horizontalOffset.value + details.delta.dx;
+                      _horizontalOffset.value =
+                          nextOffset.clamp(-maxOffset, maxOffset).toDouble();
+                    },
+                    child: ValueListenableBuilder<double>(
+                      valueListenable: _horizontalOffset,
+                      builder: (context, offset, child) {
+                        return Transform.translate(
+                          offset: Offset(offset, 0),
+                          child: child,
+                        );
+                      },
+                      child: _ActivationWarningStrip(
+                        label: _label,
+                        deadline: _warningDeadline,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+class _ActivationWarningStrip extends StatefulWidget {
   const _ActivationWarningStrip({required this.label, required this.deadline});
 
   final String label;
   final DateTime? deadline;
+
+  @override
+  State<_ActivationWarningStrip> createState() =>
+      _ActivationWarningStripState();
+}
+
+class _ActivationWarningStripState extends State<_ActivationWarningStrip> {
+  Timer? _countdownTimer;
+  Duration _remaining = Duration.zero;
+
+  @override
+  void initState() {
+    super.initState();
+    _refreshRemaining();
+    _countdownTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted) _refreshRemaining();
+    });
+  }
+
+  @override
+  void didUpdateWidget(covariant _ActivationWarningStrip oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.deadline != widget.deadline) _refreshRemaining();
+  }
+
+  @override
+  void dispose() {
+    _countdownTimer?.cancel();
+    super.dispose();
+  }
+
+  void _refreshRemaining() {
+    final deadline = widget.deadline;
+    final remaining = deadline == null
+        ? Duration.zero
+        : deadline.difference(DateTime.now());
+    setState(() => _remaining = remaining.isNegative ? Duration.zero : remaining);
+  }
+
+  String get _countdownLabel {
+    final minutes = _remaining.inMinutes.remainder(60).toString().padLeft(2, '0');
+    final seconds = _remaining.inSeconds.remainder(60).toString().padLeft(2, '0');
+    return '$minutes:$seconds';
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -808,7 +1057,9 @@ class _ActivationWarningStrip extends StatelessWidget {
               const SizedBox(width: 10),
               Flexible(
                 child: Text(
-                  deadline == null ? label : '$label',
+                  widget.deadline == null
+                      ? widget.label
+                      : '${widget.label} — المتبقي: $_countdownLabel',
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
@@ -824,4 +1075,3 @@ class _ActivationWarningStrip extends StatelessWidget {
     );
   }
 }
-

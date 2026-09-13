@@ -1,13 +1,14 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:motamayez/components/login_card.dart';
 import 'package:motamayez/helpers/helpers.dart';
 import 'package:motamayez/providers/auth_provider.dart';
-import 'package:motamayez/screens/activation_page.dart';
-import 'package:motamayez/screens/internet_connection_check_screen.dart';
 import 'package:motamayez/services/activation_service.dart';
-import 'package:motamayez/services/license_session_guard.dart';
+import 'package:motamayez/services/update_service.dart';
 import 'package:motamayez/widgets/whatsapp_support_button.dart';
 import 'package:provider/provider.dart';
+import 'package:motamayez/components/update_dialog.dart';
 
 class LoginScreen extends StatefulWidget {
   const LoginScreen({super.key});
@@ -17,7 +18,6 @@ class LoginScreen extends StatefulWidget {
 }
 
 class _LoginScreenState extends State<LoginScreen> {
-  final ActivationService _activationService = ActivationService();
   final TextEditingController _emailController = TextEditingController();
   final TextEditingController _passwordController = TextEditingController();
   late final AuthProvider authProvider;
@@ -25,12 +25,50 @@ class _LoginScreenState extends State<LoginScreen> {
   bool _isLoading = false;
   bool _rememberMe = false;
   bool _isLoadingCredentials = true;
+  bool _hasCheckedForUpdate = false;
 
   @override
   void initState() {
     super.initState();
     authProvider = Provider.of<AuthProvider>(context, listen: false);
     _loadSavedCredentials();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _checkForAppUpdate();
+    });
+  }
+
+  Future<void> _checkForAppUpdate() async {
+    if (_hasCheckedForUpdate || !mounted) return;
+    if (!Platform.isWindows) return;
+
+    _hasCheckedForUpdate = true;
+
+    try {
+      final info = await UpdateService().checkForUpdate();
+      if (!mounted || info == null || !info.hasUpdate) return;
+
+      final shouldUpdate = await UpdateDialog.show(
+        context,
+        currentVersion: info.currentVersion,
+        newVersion: info.tagName,
+      );
+
+      if (shouldUpdate == true) {
+        final messenger = ScaffoldMessenger.maybeOf(context);
+        messenger?.showSnackBar(
+          const SnackBar(content: Text('جارٍ تنزيل التحديث وتثبيته...')),
+        );
+
+        final installed = await UpdateService().downloadAndInstall(info);
+        if (installed && mounted) {
+          Future.delayed(const Duration(seconds: 1), () {
+            exit(0);
+          });
+        }
+      }
+    } catch (_) {
+      // فشل التحديث لا يجب أن يمنع فتح صفحة الدخول.
+    }
   }
 
   Future<void> _loadSavedCredentials() async {
@@ -50,121 +88,10 @@ class _LoginScreenState extends State<LoginScreen> {
     });
   }
 
-  Future<void> _handleActivationRetry() async {
-    final activationInfo = await _activationService.getActivationInfo(
-      forceServerValidation: true,
-    );
-    final activationStatus = activationInfo['status']?.toString();
-
-    if (!mounted) return;
-
-    if (activationStatus == 'valid' || activationStatus == 'grace_period') {
-      Navigator.of(context).pushAndRemoveUntil(
-        MaterialPageRoute(builder: (context) => const LoginScreen()),
-        (route) => false,
-      );
-      return;
-    }
-
-    if (activationStatus == 'not_activated' || activationStatus == 'expired') {
-      Navigator.of(context).pushAndRemoveUntil(
-        MaterialPageRoute(
-          builder:
-              (context) => ActivationPage(
-                initialMessage: activationInfo['signature_details']?.toString(),
-                renewalMode: activationStatus == 'expired',
-              ),
-        ),
-        (route) => false,
-      );
-      return;
-    }
-
-    Navigator.of(context).pushAndRemoveUntil(
-      MaterialPageRoute(
-        builder:
-            (context) => InternetConnectionCheckScreen(
-              bannerText: 'باقي 5 دقائق على فحص الإنترنت قبل التفعيل',
-              onRetry: () async {
-                final retry = await _activationService.getActivationInfo(
-                  forceServerValidation: true,
-                );
-                final retryStatus = retry['status']?.toString();
-                if (retryStatus == 'valid' || retryStatus == 'grace_period') {
-                  return true;
-                }
-                if (retryStatus == 'not_activated' ||
-                    retryStatus == 'expired') {
-                  Navigator.of(context).pushAndRemoveUntil(
-                    MaterialPageRoute(
-                      builder:
-                          (context) => ActivationPage(
-                            initialMessage:
-                                retry['signature_details']?.toString(),
-                            renewalMode: retryStatus == 'expired',
-                          ),
-                    ),
-                    (route) => false,
-                  );
-                  return true;
-                }
-                Navigator.of(context).pushAndRemoveUntil(
-                  MaterialPageRoute(
-                    builder:
-                        (context) => ActivationPage(
-                          initialMessage: retry['signature_details']?.toString(),
-                        ),
-                  ),
-                  (route) => false,
-                );
-                return true;
-              },
-            ),
-      ),
-      (route) => false,
-    );
-  }
-
   Future<void> _login() async {
     setState(() {
       _isLoading = true;
     });
-
-    var activationInfo = await _activationService.getActivationInfo(
-      forceServerValidation: false,
-    );
-    var activationStatus = activationInfo['status']?.toString();
-
-    if (activationStatus != 'valid' && activationStatus != 'grace_period') {
-      if (activationStatus == 'session_only' ||
-          activationStatus == 'needs_revalidation' ||
-          activationStatus == 'clock_tampering_detected' ||
-          activationStatus == 'runtime_suspicious') {
-        activationInfo = await _activationService.getActivationInfo(
-          forceServerValidation: true,
-        );
-        activationStatus = activationInfo['status']?.toString();
-      }
-    }
-
-    if (activationStatus != 'valid' && activationStatus != 'grace_period') {
-      if (!mounted) return;
-      setState(() {
-        _isLoading = false;
-      });
-
-      Navigator.of(context).pushAndRemoveUntil(
-        MaterialPageRoute(
-          builder:
-              (context) => ActivationPage(
-                initialMessage: activationInfo['signature_details']?.toString(),
-                renewalMode: activationStatus == 'expired',
-              ),
-        ),
-        (route) => false,
-      );
-      return;
-    }
 
     final success = await authProvider.login(
       _emailController.text.trim(),
@@ -179,12 +106,7 @@ class _LoginScreenState extends State<LoginScreen> {
     });
 
     if (success) {
-      await _activationService.markSessionStarted();
-      if (!mounted) return;
-      LicenseSessionGuard.instance.start(
-        authProvider: authProvider,
-        navigator: Navigator.of(context),
-      );
+      await ActivationService().markSessionStarted();
       showAppToast(context, 'تم تسجيل الدخول بنجاح!', ToastType.success);
       Navigator.pushReplacementNamed(context, '/home');
     } else {

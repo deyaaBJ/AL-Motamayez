@@ -89,7 +89,12 @@ class ActivationApiClient {
     final response = await _client
         .post(
           Uri.parse('$_baseUrl/activate/license/validate'),
-          headers: {'Content-Type': 'application/json'},
+          headers: {
+            'Content-Type': 'application/json',
+            // Some deployments authenticate this endpoint from the bearer
+            // header while older ones read licenseToken from the JSON body.
+            'Authorization': 'Bearer $licenseToken',
+          },
           body: jsonEncode({
             'licenseToken': licenseToken,
             'deviceId': deviceId,

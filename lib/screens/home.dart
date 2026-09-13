@@ -9,6 +9,7 @@ import 'package:motamayez/providers/product_provider.dart';
 import 'package:motamayez/providers/sales_provider.dart';
 import 'package:motamayez/providers/settings_provider.dart';
 import 'package:motamayez/services/activation_service.dart';
+import 'package:motamayez/services/license_session_guard.dart';
 import 'package:motamayez/utils/app_logger.dart';
 import 'package:motamayez/widgets/main_screen/chart_section.dart';
 import 'package:motamayez/widgets/main_screen/main_screen_header.dart';
@@ -34,26 +35,38 @@ class _MainScreenState extends State<MainScreen> {
   String _userName = 'المستخدم';
   List<Batch> _expiredBatchList = [];
   List<Batch> _expiringBatchList = [];
-  String? _activationLabel = 'جاري تحميل حالة التفعيل...';
+  String? _activationLabel;
+  Color _activationIndicatorColor = Colors.red;
   late final VoidCallback _activationInfoListener;
 
   @override
   void initState() {
     super.initState();
     _activationInfoListener = _handleActivationInfoChanged;
-    ActivationService.activationInfoChanged.addListener(_activationInfoListener);
-    // حمّل القيمة الأولية من الـ cache بسرعة
-    _loadInitialActivationLabel();
+    ActivationService.activationInfoChanged.addListener(
+      _activationInfoListener,
+    );
+    _loadActivationLabelFromServer();
     _loadInitialData();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final authProvider = context.read<AuthProvider>();
+      LicenseSessionGuard.instance.start(
+        authProvider: authProvider,
+        navigator: Navigator.of(context),
+      );
+    });
     _refreshTimer = Timer.periodic(_refreshInterval, (_) {
       if (!mounted) return;
       _refreshBatchAlerts();
+      _loadActivationLabelFromServer();
     });
   }
 
   @override
   void dispose() {
     _refreshTimer?.cancel();
+    LicenseSessionGuard.instance.stop();
     ActivationService.activationInfoChanged.removeListener(
       _activationInfoListener,
     );
@@ -62,34 +75,57 @@ class _MainScreenState extends State<MainScreen> {
 
   void _handleActivationInfoChanged() {
     if (!mounted) return;
-    _loadInitialActivationLabel();
+    _loadActivationLabelFromServer();
   }
 
-  /// تحميل سريع لقيمة التفعيل من الـ cache (بدون انتظار شبكة)
-  void _loadInitialActivationLabel() {
+  Future<void> _loadActivationLabelFromServer() async {
     final activationService = ActivationService();
-    activationService
-        .getInitialActivationInfo()
-        .then((info) {
-          if (!mounted) return;
+    try {
+      final info = await activationService.getServerActivationInfo();
+      if (!mounted) return;
 
-          final type = info['activation_type']?.toString() ?? 'permanent';
-          final remainingDays = info['remaining_days'] as int?;
+      final status = info?['status']?.toString().trim().toLowerCase();
+      final type = info?['activation_type']?.toString().trim().toLowerCase();
+      final remainingDaysValue = info?['remaining_days'];
+      final remainingDays =
+          remainingDaysValue is int
+              ? remainingDaysValue
+              : remainingDaysValue is num
+              ? remainingDaysValue.toInt()
+              : int.tryParse(remainingDaysValue?.toString() ?? '');
+      final isActive =
+          info != null &&
+          (status == 'active' || status == 'activated' || status == 'valid') &&
+          (remainingDays == null || remainingDays > 0);
 
-          setState(() {
-            if (type == 'temporary') {
-              _activationLabel =
-                  remainingDays == null
-                      ? 'التفعيل المؤقت'
-                      : 'متبقي ${remainingDays} يوم';
-            } else {
-              _activationLabel = 'التفعيل الدائم';
-            }
-          });
-        })
-        .catchError((_) {
-          // لا تضع قيمة افتراضية في حالة الخطأ
-        });
+      setState(() {
+        if (!isActive) {
+          _activationLabel = null;
+          _activationIndicatorColor = Colors.red;
+          return;
+        }
+
+        _activationLabel =
+            type == 'temporary' && remainingDays != null
+                ? _formatRemainingDaysLabel(remainingDays)
+                : type == 'temporary'
+                ? 'التفعيل المؤقت'
+                : 'التفعيل الدائم';
+        _activationIndicatorColor = const Color(0xFF16A34A);
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _activationLabel = null;
+        _activationIndicatorColor = Colors.red;
+      });
+    }
+  }
+
+  String _formatRemainingDaysLabel(int days) {
+    if (days == 1) return 'متبقي يوم واحد';
+    if (days == 2) return 'متبقي يومين';
+    return 'متبقي $days أيام';
   }
 
   Future<void> _loadInitialData() async {
@@ -189,7 +225,10 @@ class _MainScreenState extends State<MainScreen> {
             (alerts['expiring_soon_list'] as List<Batch>?) ?? [];
       });
     } catch (e) {
-      appLog('Ø®Ø·Ø£ ÙÙŠ ØªØ­Ø¯ÙŠØ« ØªÙ†Ø¨ÙŠÙ‡Ø§Øª Ø§Ù„ÙˆØ§Ø±Ø¯Ø§Øª: $e', name: 'MainScreen');
+      appLog(
+        'Ø®Ø·Ø£ ÙÙŠ ØªØ­Ø¯ÙŠØ« ØªÙ†Ø¨ÙŠÙ‡Ø§Øª Ø§Ù„ÙˆØ§Ø±Ø¯Ø§Øª: $e',
+        name: 'MainScreen',
+      );
     }
   }
 
@@ -243,6 +282,7 @@ class _MainScreenState extends State<MainScreen> {
                 MainScreenHeader(
                   userName: _userName,
                   activationLabel: _activationLabel,
+                  indicatorColor: _activationIndicatorColor,
                 ),
                 const SizedBox(height: 16),
                 if (_isLoading)

@@ -6,6 +6,7 @@ import 'package:motamayez/services/license_session_guard.dart';
 import 'package:motamayez/services/local_backup_service.dart';
 import 'package:provider/provider.dart';
 import 'package:motamayez/providers/settings_provider.dart';
+import 'package:motamayez/widgets/license_session_warning_banner.dart';
 
 class BaseLayout extends StatefulWidget {
   final Widget child;
@@ -579,34 +580,39 @@ class _BaseLayoutState extends State<BaseLayout> {
 
           // المحتوى الرئيسي
           Expanded(
-            child: Column(
+            child: Stack(
               children: [
-                // الشريط العلوي
-                _buildTopSidebar(),
+                Column(
+                  children: [
+                    // الشريط العلوي
+                    _buildTopSidebar(),
 
-                // المحتوى
-                Expanded(
-                  child: SafeArea(
-                    left: false,
-                    top: false,
-                    right: false,
-                    child: Container(
-                      decoration: const BoxDecoration(
-                        color: Colors.white,
-                        borderRadius: BorderRadius.only(
-                          topLeft: Radius.circular(16),
+                    // المحتوى
+                    Expanded(
+                      child: SafeArea(
+                        left: false,
+                        top: false,
+                        right: false,
+                        child: Container(
+                          decoration: const BoxDecoration(
+                            color: Colors.white,
+                            borderRadius: BorderRadius.only(
+                              topLeft: Radius.circular(16),
+                            ),
+                          ),
+                          margin: const EdgeInsets.only(left: 1, top: 1),
+                          child: ClipRRect(
+                            borderRadius: const BorderRadius.only(
+                              topLeft: Radius.circular(16),
+                            ),
+                            child: widget.child,
+                          ),
                         ),
-                      ),
-                      margin: const EdgeInsets.only(left: 1, top: 1),
-                      child: ClipRRect(
-                        borderRadius: const BorderRadius.only(
-                          topLeft: Radius.circular(16),
-                        ),
-                        child: widget.child,
                       ),
                     ),
-                  ),
+                  ],
                 ),
+                const LicenseSessionWarningBanner(),
               ],
             ),
           ),

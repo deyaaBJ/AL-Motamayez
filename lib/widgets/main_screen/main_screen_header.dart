@@ -4,15 +4,19 @@ import 'package:motamayez/utils/date_utils.dart';
 class MainScreenHeader extends StatelessWidget {
   final String userName;
   final String? activationLabel;
+  final Color indicatorColor;
 
   const MainScreenHeader({
     super.key,
     required this.userName,
     required this.activationLabel,
+    this.indicatorColor = const Color(0xFF7C3AED),
   });
 
   @override
   Widget build(BuildContext context) {
+    final hasLabel = activationLabel?.trim().isNotEmpty == true;
+
     return Container(
       padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 4),
       decoration: BoxDecoration(
@@ -72,28 +76,27 @@ class MainScreenHeader extends StatelessWidget {
               ),
             ),
             child: Row(
+              mainAxisSize: MainAxisSize.min,
               children: [
                 Container(
                   width: 8,
                   height: 8,
                   decoration: BoxDecoration(
-                    gradient: const LinearGradient(
-                      colors: [Color(0xFF7C3AED), Color(0xFFA78BFA)],
-                    ),
+                    color: indicatorColor,
                     borderRadius: BorderRadius.circular(4),
                   ),
                 ),
-                const SizedBox(width: 8),
-                Text(
-                  activationLabel?.isNotEmpty == true
-                      ? activationLabel!
-                      : 'ليبل تجريبي',
-                  style: const TextStyle(
-                    fontSize: 12,
-                    color: Color(0xFF4C1D95),
-                    fontWeight: FontWeight.w600,
+                if (hasLabel) ...[
+                  const SizedBox(width: 8),
+                  Text(
+                    activationLabel!.trim(),
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: Color(0xFF4C1D95),
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
-                ),
+                ],
               ],
             ),
           ),

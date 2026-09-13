@@ -60,10 +60,11 @@ final class LicenseStateManager {
   final DeviceFingerprintResolver _resolveDeviceFingerprint;
   final SecurityRuntimeService _securityRuntime;
 
-  static const Duration permanentRevalidationInterval = Duration(days: 5);
+  // Every license is revalidated daily, anchored to its activation time.
+  static const Duration permanentRevalidationInterval = Duration(days: 1);
   static const Duration permanentOfflineGrace = Duration.zero;
-  static const Duration temporaryRevalidationInterval = Duration(hours: 24);
-  static const Duration temporaryOfflineGrace = Duration(hours: 12);
+  static const Duration temporaryRevalidationInterval = Duration(days: 1);
+  static const Duration temporaryOfflineGrace = Duration.zero;
   static const Duration suspiciousClockRollback = Duration(hours: 6);
 
   Future<Map<String, dynamic>?> loadLicenseCache() async {
@@ -87,8 +88,46 @@ final class LicenseStateManager {
 
   Future<void> persistLicenseCache(Map<String, dynamic> cache) async {
     final updated = Map<String, dynamic>.from(cache);
+    updated['licenseType'] = _resolveLicenseType(updated);
     updated['integrity'] = LicenseStorage.computeIntegrityHash(updated);
     await _storage.saveLicenseCache(updated);
+  }
+
+  String _resolveLicenseType(Map<String, dynamic> cache) {
+    String normalize(String? value) {
+      final type = value?.trim().toLowerCase();
+      if (type == null || type.isEmpty) return '';
+      if (type == 'temporary' || type == 'temp') return 'temporary';
+      if (RegExp(r'^day-?\d+$', caseSensitive: false).hasMatch(type)) {
+        return 'temporary';
+      }
+      if (type == 'permanent' || type == 'lifetime' || type == 'lifetime_license') {
+        return 'permanent';
+      }
+      return type;
+    }
+
+    final explicitType = cache['licenseType']?.toString().trim();
+    if (explicitType != null && explicitType.isNotEmpty) {
+      return normalize(explicitType);
+    }
+
+    final explicitActivationType = cache['activation_type']?.toString().trim();
+    if (explicitActivationType != null && explicitActivationType.isNotEmpty) {
+      return normalize(explicitActivationType);
+    }
+
+    final serverType = cache['type']?.toString().trim();
+    if (serverType != null && serverType.isNotEmpty) {
+      return normalize(serverType);
+    }
+
+    final expiresAt = cache['expiresAt']?.toString().trim();
+    if (expiresAt != null && expiresAt.isNotEmpty) {
+      return 'temporary';
+    }
+
+    return 'permanent';
   }
 
   DateTime computeOfflineGraceUntil({
@@ -225,7 +264,13 @@ final class LicenseStateManager {
             ..['expiresAt'] = validation.license!['expiresAt']?.toString()
             ..['activatedAt'] =
                 validation.license!['activatedAt']?.toString() ??
-                cache['activatedAt']?.toString();
+                cache['activatedAt']?.toString()
+            // Freeze the daily slot when an older cache is first read.  The
+            // server may refresh an issued-at field on every validation.
+            ..['revalidationAnchorAt'] =
+                cache['revalidationAnchorAt']?.toString() ??
+                cache['activatedAt']?.toString() ??
+                validation.license!['activatedAt']?.toString();
 
       if (await _storage.hasLegacySensitiveState()) {
         updated['licenseStatus'] = 'needs_revalidation';
@@ -376,7 +421,11 @@ final class LicenseStateManager {
           ..['tamperDetected'] = trustScore.suspiciousRuntime
           ..['runtimeTrustScore'] = trustScore.score
           ..['runtimeSignals'] =
-              trustScore.signals.map((signal) => signal.name).toList();
+              trustScore.signals.map((signal) => signal.name).toList()
+          ..['revalidationAnchorAt'] =
+              cache['revalidationAnchorAt']?.toString() ??
+              cache['activatedAt']?.toString() ??
+              license['activatedAt']?.toString();
 
     if (await _storage.hasLegacySensitiveState()) {
       updated['licenseStatus'] = 'needs_revalidation';
@@ -550,7 +599,7 @@ final class LicenseStateManager {
     final offlineGraceUntil = DateTime.tryParse(
       cache['offlineGraceUntil']?.toString() ?? '',
     );
-    final licenseType = cache['licenseType']?.toString() ?? 'permanent';
+    final licenseType = _resolveLicenseType(cache);
 
     if (lastKnownServerTime != null &&
         now.isBefore(lastKnownServerTime.subtract(suspiciousClockRollback))) {
@@ -609,7 +658,17 @@ final class LicenseStateManager {
         licenseType == 'temporary'
             ? temporaryRevalidationInterval
             : permanentRevalidationInterval;
-    final nextRevalidationAt = lastValidatedAt.add(interval);
+    final activatedAt = DateTime.tryParse(
+      cache['revalidationAnchorAt']?.toString() ??
+          cache['activatedAt']?.toString() ??
+          license['activatedAt']?.toString() ??
+          '',
+    );
+    final nextRevalidationAt = _nextScheduledRevalidation(
+      lastValidatedAt: lastValidatedAt,
+      activatedAt: activatedAt,
+      interval: interval,
+    );
 
     if (now.isBefore(nextRevalidationAt)) {
       return LicenseEvaluationResult(
@@ -653,7 +712,7 @@ final class LicenseStateManager {
       );
     }
 
-    // انقضت 5 أيام بالضبط (permanentRevalidationInterval) من آخر تحقق
+    // انتهت فترة السماح دون تحقق ناجح من السيرفر.
     // ناجح مع السيرفر، دون أي إعادة تحقق نجحت خلالها. هذا هو الحد
     // القاطع: يُمنع الدخول لحد ما يتصل بالنت ويتحقق من جديد، بغض
     // النظر عن صحة التوقيع المحلي أو عدم وجود expiresAt.
@@ -668,6 +727,27 @@ final class LicenseStateManager {
       nextRevalidationAt: nextRevalidationAt,
       offlineGraceUntil: constrainedGraceUntil,
       trustScore: trustScore,
+    );
+  }
+
+  DateTime _nextScheduledRevalidation({
+    required DateTime lastValidatedAt,
+    required DateTime? activatedAt,
+    required Duration interval,
+  }) {
+    if (activatedAt == null || lastValidatedAt.isBefore(activatedAt)) {
+      return lastValidatedAt.add(interval);
+    }
+
+    // Keep checks aligned with activation time even when a late online check
+    // updates lastValidatedAt after the scheduled deadline.
+    final elapsedIntervals =
+        lastValidatedAt.difference(activatedAt).inMicroseconds ~/
+        interval.inMicroseconds;
+    return activatedAt.add(
+      Duration(
+        microseconds: (elapsedIntervals + 1) * interval.inMicroseconds,
+      ),
     );
   }
 }
