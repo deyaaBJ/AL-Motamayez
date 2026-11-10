@@ -92,8 +92,11 @@ class LocalBackupService with ChangeNotifier {
       }
 
       final dbHelper = DBHelper();
+      final db = await dbHelper.db;
+      // Checkpoint WAL so the copied main file contains committed transactions.
+      await db.rawQuery('PRAGMA wal_checkpoint(FULL)');
       await dbHelper.close();
-      _logLocal('Database connection closed before backup copy.');
+      _logLocal('Database checkpointed and closed before backup copy.');
 
       final timestamp = DateTime.now()
           .toIso8601String()
@@ -127,7 +130,7 @@ class LocalBackupService with ChangeNotifier {
       final zipName = 'motamayez_backup_$timestamp.zip';
 
       final destinationDb = File(p.join(backupFolder.path, dbBackupName));
-      await sourceDbFile.copy(destinationDb.path);
+      await copiedDbFile.copy(destinationDb.path);
       if (!await destinationDb.exists() || await destinationDb.length() <= 0) {
         throw Exception(
           'Destination DB backup is missing or empty: ${destinationDb.path}',

@@ -23,15 +23,14 @@ class PurchaseItemProvider with ChangeNotifier {
       double displayQuantity = quantity;
       final subtotal = quantity * costPrice;
 
-      if (isUnit && unitContainQty > 1) {
-        displayQuantity = quantity / unitContainQty;
-      }
+      final stockQuantity = isUnit ? quantity * unitContainQty : quantity;
+      if (isUnit && unitContainQty > 1) displayQuantity = quantity;
 
       // ✅ التعديل هنا: شيلنا purchase_item_id من الإدراج
       purchaseItemId = await txn.insert('purchase_items', {
         'purchase_id': purchaseId,
         'product_id': productId,
-        'quantity': quantity,
+        'quantity': stockQuantity,
         'cost_price': costPrice,
         'subtotal': subtotal,
         'unit_id': unitId,
@@ -56,8 +55,8 @@ class PurchaseItemProvider with ChangeNotifier {
 
       // حساب المتوسط المرجح للتكلفة
       final totalOldCost = oldQty * oldCost;
-      final totalNewCost = subtotal;
-      final totalQty = oldQty + quantity;
+      final totalNewCost = stockQuantity * costPrice;
+      final totalQty = oldQty + stockQuantity;
 
       double newAverageCost = costPrice;
 

@@ -317,7 +317,11 @@ class LicenseStorage {
                 : _estimateNextRevalidationAt(
                   state['lastValidationAt'].toString(),
                   licenseType,
-                  state['activatedAt']?.toString(),
+                  // The anchor is immutable after the first activation.
+                  // Never use a potentially refreshed token `activatedAt`
+                  // value to build the persisted daily schedule.
+                  state['revalidationAnchorAt']?.toString() ??
+                      state['activatedAt']?.toString(),
                 ),
         'signature_details': state['failureReason']?.toString(),
       };

@@ -42,32 +42,41 @@ class _InternetConnectionCheckScreenState
   Future<void> _retrySilently() async {
     if (_checking) return;
     _checking = true;
-    final online = await widget.onRetry();
-    if (!mounted) return;
+    try {
+      final online = await widget.onRetry();
+      if (!mounted) return;
 
-    if (online) {
-      setState(() {
-        _message = 'تمت عودة الاتصال، جاري متابعة فحص التفعيل...';
-      });
+      if (online) {
+        setState(() {
+          _message = 'تمت عودة الاتصال، جاري متابعة فحص التفعيل...';
+        });
+      }
+    } finally {
+      _checking = false;
     }
-
-    _checking = false;
   }
 
   Future<void> _retryNow() async {
+    if (_checking) return;
     setState(() {
+      _checking = true;
       _message = 'جاري التحقق من الاتصال...';
     });
 
-    final online = await widget.onRetry();
-    if (!mounted) return;
-
-    setState(() {
-      _message =
-          online
-              ? 'تمت عودة الاتصال، جاري متابعة فحص التفعيل...'
-              : 'لا يوجد اتصال بالإنترنت حاليًا. جاري انتظار عودة الاتصال...';
-    });
+    var online = false;
+    try {
+      online = await widget.onRetry();
+    } finally {
+      if (mounted) {
+        setState(() {
+          _checking = false;
+          _message =
+              online
+                  ? 'تمت عودة الاتصال، جاري متابعة فحص التفعيل...'
+                  : 'لا يوجد اتصال بالإنترنت حاليًا. جاري انتظار عودة الاتصال...';
+        });
+      }
+    }
   }
 
   @override

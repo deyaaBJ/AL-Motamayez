@@ -46,7 +46,7 @@ class _MainScreenState extends State<MainScreen> {
     ActivationService.activationInfoChanged.addListener(
       _activationInfoListener,
     );
-    _loadActivationLabelFromServer();
+    _loadActivationLabelFromCache();
     _loadInitialData();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
@@ -59,7 +59,8 @@ class _MainScreenState extends State<MainScreen> {
     _refreshTimer = Timer.periodic(_refreshInterval, (_) {
       if (!mounted) return;
       _refreshBatchAlerts();
-      _loadActivationLabelFromServer();
+      // The activation label is session data. Refreshing dashboard statistics
+      // must not trigger another activation-server request.
     });
   }
 
@@ -75,15 +76,27 @@ class _MainScreenState extends State<MainScreen> {
 
   void _handleActivationInfoChanged() {
     if (!mounted) return;
-    _loadActivationLabelFromServer();
+    _applyActivationInfo(ActivationService.activationInfoChanged.value);
   }
 
-  Future<void> _loadActivationLabelFromServer() async {
-    final activationService = ActivationService();
-    try {
-      final info = await activationService.getServerActivationInfo();
-      if (!mounted) return;
+  void _loadActivationLabelFromCache() {
+    final cachedInfo = ActivationService.activationInfoChanged.value;
+    if (cachedInfo != null) {
+      _applyActivationInfo(cachedInfo);
+      return;
+    }
 
+    // Home may be reached before AppEntry finishes publishing the startup
+    // snapshot. Read the locally verified license cache; this never performs
+    // a network request.
+    ActivationService().getInitialActivationInfo().then((info) {
+      _applyActivationInfo(info);
+    });
+  }
+
+  void _applyActivationInfo(Map<String, dynamic>? info) {
+    if (!mounted) return;
+    try {
       final status = info?['status']?.toString().trim().toLowerCase();
       final type = info?['activation_type']?.toString().trim().toLowerCase();
       final remainingDaysValue = info?['remaining_days'];
@@ -113,13 +126,7 @@ class _MainScreenState extends State<MainScreen> {
                 : 'التفعيل الدائم';
         _activationIndicatorColor = const Color(0xFF16A34A);
       });
-    } catch (_) {
-      if (!mounted) return;
-      setState(() {
-        _activationLabel = null;
-        _activationIndicatorColor = Colors.red;
-      });
-    }
+    } catch (_) {}
   }
 
   String _formatRemainingDaysLabel(int days) {

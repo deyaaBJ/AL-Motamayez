@@ -374,9 +374,7 @@ class _AppEntryState extends State<AppEntry> with WidgetsBindingObserver {
     }
 
     final warningAt =
-        deadline == null
-            ? null
-            : deadline.subtract(const Duration(minutes: 5));
+        deadline == null ? null : deadline.subtract(const Duration(minutes: 5));
     print(
       '[ActivationSchedule] stored next_revalidation_at: '
       '${info['next_revalidation_at']} | activated_at: ${info['activated_at']} | '
@@ -433,7 +431,9 @@ class _AppEntryState extends State<AppEntry> with WidgetsBindingObserver {
   }
 
   Future<void> _runScheduledActivationCheck() async {
-    print('[ActivationSchedule] starting required server validation at ${DateTime.now()}');
+    print(
+      '[ActivationSchedule] starting required server validation at ${DateTime.now()}',
+    );
     final hasInternet = await _hasInternetConnection();
     if (!mounted) return;
 
@@ -572,10 +572,31 @@ class _AppEntryState extends State<AppEntry> with WidgetsBindingObserver {
       return false;
     }
 
+    final result = await _checkActivation(forceServerValidation: true);
+    if (!mounted) return false;
+
+    final status = result['status']?.toString();
+    final serverCheckSucceeded =
+        (status == 'valid' || status == 'grace_period') &&
+        result['server_validated'] == true;
+    final serverReturnedFinalStatus =
+        status == 'not_activated' || status == 'expired';
+
+    // DNS being available is not enough. Keep this screen visible when the
+    // activation request itself failed, so a temporary outage cannot become
+    // an activation request screen or a loading loop.
+    if (!serverCheckSucceeded && !serverReturnedFinalStatus) {
+      setState(() {
+        _lastKnownInternet = false;
+        _requiresActivationCheckGate = true;
+      });
+      return false;
+    }
+
     setState(() {
       _lastKnownInternet = true;
       _activationPageSeed = DateTime.now().microsecondsSinceEpoch;
-      _activationCheck = _checkActivation(forceServerValidation: true);
+      _activationCheck = Future.value(result);
     });
     return true;
   }
@@ -1021,15 +1042,22 @@ class _ActivationWarningStripState extends State<_ActivationWarningStrip> {
 
   void _refreshRemaining() {
     final deadline = widget.deadline;
-    final remaining = deadline == null
-        ? Duration.zero
-        : deadline.difference(DateTime.now());
-    setState(() => _remaining = remaining.isNegative ? Duration.zero : remaining);
+    final remaining =
+        deadline == null ? Duration.zero : deadline.difference(DateTime.now());
+    setState(
+      () => _remaining = remaining.isNegative ? Duration.zero : remaining,
+    );
   }
 
   String get _countdownLabel {
-    final minutes = _remaining.inMinutes.remainder(60).toString().padLeft(2, '0');
-    final seconds = _remaining.inSeconds.remainder(60).toString().padLeft(2, '0');
+    final minutes = _remaining.inMinutes
+        .remainder(60)
+        .toString()
+        .padLeft(2, '0');
+    final seconds = _remaining.inSeconds
+        .remainder(60)
+        .toString()
+        .padLeft(2, '0');
     return '$minutes:$seconds';
   }
 

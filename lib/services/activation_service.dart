@@ -303,17 +303,40 @@ class ActivationService {
   }
 
   bool _shouldClearLocalActivationForServerStatus(String? status) {
-    final normalized = status?.trim().toLowerCase();
+    final normalized = status
+        ?.trim()
+        .toLowerCase()
+        .replaceAll('-', '_')
+        .replaceAll(' ', '_');
+    final statusParts = normalized?.split('_') ?? const <String>[];
     return normalized == 'not_activated' ||
         normalized == 'inactive' ||
         normalized == 'deactivated' ||
         normalized == 'disabled' ||
         normalized == 'revoked' ||
         normalized == 'rejected' ||
+        normalized == 'declined' ||
+        normalized == 'denied' ||
+        normalized == 'cancel' ||
+        normalized == 'canceled' ||
+        normalized == 'cancelled' ||
         normalized == 'expired' ||
         normalized == 'device_changed' ||
         normalized == 'multiple_devices_detected' ||
-        normalized == 'requires_manual_review';
+        normalized == 'requires_manual_review' ||
+        statusParts.any(
+          (part) => const {
+            'reject',
+            'rejected',
+            'cancel',
+            'canceled',
+            'cancelled',
+            'decline',
+            'declined',
+            'deny',
+            'denied',
+          }.contains(part),
+        );
   }
 
   Future<Map<String, dynamic>> _saveServerActivationResponse({
@@ -570,6 +593,41 @@ class ActivationService {
     );
   }
 
+  bool _looksLikeRejectedRequest({
+    String? status,
+    String? rejectionReason,
+    String? message,
+  }) {
+    const rejectionMarkers = {
+      'reject',
+      'rejected',
+      'rejection',
+      'decline',
+      'declined',
+      'deny',
+      'denied',
+      'cancel',
+      'canceled',
+      'cancelled',
+      'refused',
+    };
+
+    for (final value in [status, rejectionReason, message]) {
+      final normalized = value?.trim().toLowerCase();
+      if (normalized == null || normalized.isEmpty) continue;
+      if (normalized.contains('مرفوض') ||
+          normalized.contains('رفض') ||
+          normalized.contains('ملغي') ||
+          normalized.contains('إلغاء')) {
+        return true;
+      }
+      final words = normalized.split(RegExp(r'[^a-z]+'));
+      if (words.any(rejectionMarkers.contains)) return true;
+    }
+
+    return false;
+  }
+
   Future<void> _clearActivationBlockStatus() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove(_activationBlockStatusKey);
@@ -711,9 +769,12 @@ class ActivationService {
     final serverRevalidateAfter = DateTime.tryParse(
       claims['revalidateAfter']?.toString() ?? '',
     );
-    // The API supplies the authoritative first daily deadline. Derive the
-    // activation slot from it exactly once, then keep that local slot fixed.
+    // The API supplies the authoritative first daily deadline only before a
+    // local activation exists.  This method is also called by the startup
+    // status check; treating that response as a new activation would move the
+    // daily slot every time the app opens.
     final useServerSchedule =
+        existingCache == null &&
         (firstServerAnchor == null || firstServerAnchor.isEmpty) &&
         serverRevalidateAfter != null;
     final serverActivationAt = serverRevalidateAfter
@@ -744,7 +805,7 @@ class ActivationService {
             ? firstServerAnchor
             : existingAnchor == null || existingAnchor.isEmpty
             ? (existingCache?['revalidationAnchorAt']?.toString() ??
-                  activatedAt)
+                activatedAt)
             : existingAnchor;
     final envelope = {
       'license': license,
@@ -1213,8 +1274,16 @@ class ActivationService {
       final data = response['body'] as Map<String, dynamic>;
       final responseData = _mapValue(data['data']);
       final request = _extractRequestData(data);
+      final requestStatus =
+          _firstTextValue(request, ['status', 'requestStatus']) ??
+          _firstTextValue(responseData, ['requestStatus']) ??
+          _firstTextValue(data, ['requestStatus']);
       final status =
+          (_shouldClearLocalActivationForServerStatus(requestStatus)
+              ? requestStatus
+              : null) ??
           _firstTextValue(responseData, ['status', 'licenseStatus']) ??
+          requestStatus ??
           _extractRequestStatus(data, request, fallback: 'not_activated');
       final activated = _isServerActivated(data, responseData, status);
 
@@ -1240,6 +1309,7 @@ class ActivationService {
       }
 
       if (!activated) {
+        final rejectionReason = _extractRejectionReason(data, request);
         if (_shouldClearLocalActivationForServerStatus(status)) {
           await clearActivation();
           // السيرفر هو مصدر الحقيقة هنا: سجّل الرفض/الحظر بشكل صريح
@@ -1251,6 +1321,7 @@ class ActivationService {
           'success': true,
           'activated': false,
           'status': status,
+          'rejectionReason': rejectionReason,
           'message': _messageOrDefault(
             data['message'],
             'Device is not active.',
@@ -1413,6 +1484,46 @@ class ActivationService {
       );
       final statusCode = response['statusCode'] as int;
       final data = response['body'] as Map<String, dynamic>;
+      final request = _extractRequestData(data);
+      final status = _extractRequestStatus(data, request, fallback: '');
+      final assignedCode = _extractAssignedCode(data, request);
+      final rejectionReason = _extractRejectionReason(data, request);
+      final responseMessage = data['message']?.toString();
+
+      if (statusCode == 404 ||
+          rejectionReason != null ||
+          _looksLikeRejectedRequest(
+            status: status,
+            message: responseMessage,
+          )) {
+        await _storage.clearPendingRequest();
+        return {
+          'success': true,
+          'requestId': effectiveRequestId,
+          'status': 'rejected',
+          'assignedCode': null,
+          'rejectionReason': rejectionReason,
+          'message': _messageOrDefault(
+            responseMessage,
+            'تم رفض الطلب، ويمكنك إرسال طلب جديد.',
+          ),
+        };
+      }
+
+      if (_shouldClearLocalActivationForServerStatus(status)) {
+        await _storage.clearPendingRequest();
+        return {
+          'success': true,
+          'requestId': effectiveRequestId,
+          'status': status,
+          'assignedCode': assignedCode,
+          'rejectionReason': rejectionReason,
+          'message': _messageOrDefault(
+            data['message'],
+            'انتهى الطلب السابق. يمكنك إرسال طلب تفعيل جديد.',
+          ),
+        };
+      }
 
       if (statusCode != 200) {
         return {
@@ -1424,26 +1535,18 @@ class ActivationService {
         };
       }
 
-      final request = _extractRequestData(data);
-      final legacyStatus = _extractRequestStatus(data, request);
-      final assignedCode = _extractAssignedCode(data, request);
-      final legacyRejectionReason = _extractRejectionReason(data, request);
-      if (_shouldClearLocalActivationForServerStatus(legacyStatus)) {
-        await _storage.clearPendingRequest();
-      } else {
-        await _storage.savePendingRequest(
-          requestId: effectiveRequestId,
-          status: legacyStatus,
-          assignedCode: assignedCode,
-        );
-      }
+      await _storage.savePendingRequest(
+        requestId: effectiveRequestId,
+        status: status,
+        assignedCode: assignedCode,
+      );
 
       return {
         'success': true,
         'requestId': effectiveRequestId,
-        'status': legacyStatus,
+        'status': status,
         'assignedCode': assignedCode,
-        'rejectionReason': legacyRejectionReason,
+        'rejectionReason': rejectionReason,
         'message': _messageOrDefault(data['message'], 'تم تحديث حالة الطلب'),
       };
     } catch (error, stackTrace) {
@@ -1780,17 +1883,22 @@ class ActivationService {
       if (serverStatus['success'] == true &&
           serverStatus['activated'] == true) {
         final localInfo = await _activationInfoFromLocalEvaluation();
+        // Publish the server-confirmed state so screens can render this
+        // session from the local snapshot without issuing their own request.
+        activationInfoChanged.value = Map<String, dynamic>.from(localInfo);
         return {
           ...localInfo,
           'server_validated': true,
         };
       }
       if (serverStatus['status']?.toString() == 'not_activated') {
-        return {
+        final inactiveInfo = {
           'has_activation': false,
           'status': 'not_activated',
           'signature_details': serverStatus['message']?.toString(),
         };
+        activationInfoChanged.value = Map<String, dynamic>.from(inactiveInfo);
+        return inactiveInfo;
       }
 
       // The token-validation endpoint is authoritative for an existing
@@ -1859,7 +1967,7 @@ class ActivationService {
       updatedState['licenseStatus'] = 'valid';
       await _persistCache(updatedState);
       await _clearActivationBlockStatus();
-      activationInfoChanged.value = {
+      final validatedInfo = {
         'has_activation': true,
         'status': 'valid',
         'activation_type': _resolveLicenseTypeFromActivation({
@@ -1874,10 +1982,10 @@ class ActivationService {
                 ? null
                 : _calculateRemainingDays(updatedState['expiresAt'].toString()),
       };
+      activationInfoChanged.value = Map<String, dynamic>.from(validatedInfo);
 
       return {
-        'has_activation': true,
-        'status': 'valid',
+        ...validatedInfo,
         // This distinguishes a real server response from a local fallback
         // after a transport failure. Scheduled checks must never accept the
         // latter as success.

@@ -54,20 +54,17 @@ class _LoginScreenState extends State<LoginScreen> {
       );
 
       if (shouldUpdate == true) {
-        final messenger = ScaffoldMessenger.maybeOf(context);
-        messenger?.showSnackBar(
-          const SnackBar(content: Text('جارٍ تنزيل التحديث وتثبيته...')),
-        );
-
         final installed = await UpdateService().downloadAndInstall(info);
         if (installed && mounted) {
-          Future.delayed(const Duration(seconds: 1), () {
-            exit(0);
-          });
+          exit(0);
+        } else if (mounted) {
+          ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+            const SnackBar(content: Text('فشل تنزيل التحديث أو تجهيزه. حاول مرة أخرى لاحقاً.')),
+          );
         }
       }
     } catch (_) {
-      // فشل التحديث لا يجب أن يمنع فتح صفحة الدخول.
+      // ÙØ´Ù„ Ø§Ù„ØªØ­Ø¯ÙŠØ« Ù„Ø§ ÙŠØ¬Ø¨ Ø£Ù† ÙŠÙ…Ù†Ø¹ ÙØªØ­ ØµÙØ­Ø© Ø§Ù„Ø¯Ø®ÙˆÙ„.
     }
   }
 
@@ -110,7 +107,7 @@ class _LoginScreenState extends State<LoginScreen> {
       showAppToast(context, 'تم تسجيل الدخول بنجاح!', ToastType.success);
       Navigator.pushReplacementNamed(context, '/home');
     } else {
-      showAppToast(context, 'البريد أو كلمة السر خاطئة', ToastType.error);
+      showAppToast(context, 'Ø§Ù„Ø¨Ø±ÙŠØ¯ Ø£Ùˆ ÙƒÙ„Ù…Ø© Ø§Ù„Ø³Ø± Ø®Ø§Ø·Ø¦Ø©', ToastType.error);
     }
   }
 
@@ -163,7 +160,7 @@ class _LoginScreenState extends State<LoginScreen> {
             border: Border.all(color: Colors.white.withOpacity(0.24)),
           ),
           child: const Text(
-            'المتميز',
+            'Ø§Ù„Ù…ØªÙ…ÙŠØ²',
             style: TextStyle(
               fontFamily: 'Amiri',
               fontWeight: FontWeight.bold,
@@ -188,7 +185,7 @@ class _LoginScreenState extends State<LoginScreen> {
                 CircularProgressIndicator(color: Colors.white),
                 SizedBox(height: 10),
                 Text(
-                  'جاري تحميل البيانات...',
+                  'Ø¬Ø§Ø±ÙŠ ØªØ­Ù…ÙŠÙ„ Ø§Ù„Ø¨ÙŠØ§Ù†Ø§Øª...',
                   style: TextStyle(color: Colors.white),
                 ),
               ],
@@ -207,7 +204,7 @@ class _LoginScreenState extends State<LoginScreen> {
             ),
         const SizedBox(height: 30),
         const Text(
-          '© Motamayez POS. جميع الحقوق محفوظة',
+          'Â© Motamayez POS. Ø¬Ù…ÙŠØ¹ Ø§Ù„Ø­Ù‚ÙˆÙ‚ Ù…Ø­ÙÙˆØ¸Ø©',
           style: TextStyle(color: Colors.white70, fontSize: 14),
         ),
       ],

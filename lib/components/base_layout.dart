@@ -6,7 +6,6 @@ import 'package:motamayez/services/license_session_guard.dart';
 import 'package:motamayez/services/local_backup_service.dart';
 import 'package:provider/provider.dart';
 import 'package:motamayez/providers/settings_provider.dart';
-import 'package:motamayez/widgets/license_session_warning_banner.dart';
 
 class BaseLayout extends StatefulWidget {
   final Widget child;
@@ -612,7 +611,6 @@ class _BaseLayoutState extends State<BaseLayout> {
                     ),
                   ],
                 ),
-                const LicenseSessionWarningBanner(),
               ],
             ),
           ),

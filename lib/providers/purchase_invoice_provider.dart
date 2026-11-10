@@ -334,8 +334,15 @@ class PurchaseInvoiceProvider with ChangeNotifier {
         remainingAmount = totalCost - paidAmount;
       }
 
+      if (!['cash', 'credit', 'partial'].contains(paymentType) ||
+          !totalCost.isFinite || !paidAmount.isFinite ||
+          totalCost < 0 || paidAmount < 0 || paidAmount > totalCost) {
+        throw ArgumentError('Invalid purchase invoice amounts.');
+      }
+
       // إدخال الفاتورة
-      final invoiceId = await db.insert('purchase_invoices', {
+      final invoiceId = await db.transaction((txn) async {
+        final id = await txn.insert('purchase_invoices', {
         'supplier_id': supplierId,
         'date': DateTime.now().toIso8601String(),
         'total_cost': totalCost,
@@ -343,34 +350,34 @@ class PurchaseInvoiceProvider with ChangeNotifier {
         'remaining_amount': remainingAmount,
         'payment_type': paymentType,
         'note': note ?? '',
-      });
+        });
 
       // 🔹 تسجيل حركة الشراء (دائماً)
-      await db.insert('supplier_transactions', {
+      await txn.insert('supplier_transactions', {
         'supplier_id': supplierId,
-        'purchase_invoice_id': invoiceId,
+        'purchase_invoice_id': id,
         'amount': totalCost,
         'type': 'purchase',
         'date': DateTime.now().toIso8601String(),
-        'note': 'فاتورة شراء #$invoiceId ($paymentType)',
+        'note': 'فاتورة شراء #$id ($paymentType)',
       });
 
       // 🔹 تسجيل الدفعة (إذا وجدت)
       if (paidAmount > 0) {
-        await db.insert('supplier_transactions', {
+        await txn.insert('supplier_transactions', {
           'supplier_id': supplierId,
-          'purchase_invoice_id': invoiceId,
+          'purchase_invoice_id': id,
           'amount': paidAmount,
           'type': 'payment',
           'date': DateTime.now().toIso8601String(),
-          'note': 'دفعة على فاتورة #$invoiceId',
+          'note': 'دفعة على فاتورة #$id',
         });
         log('   ✅ تم تسجيل دفعة: $paidAmount');
       }
 
       // 🔹 تحديث رصيد المورد (فقط للدين المتبقي)
       if (remainingAmount > 0) {
-        await db.rawInsert(
+        await txn.rawInsert(
           '''
         INSERT INTO supplier_balance (supplier_id, balance, last_updated)
         VALUES (?, ?, ?)
@@ -390,6 +397,9 @@ class PurchaseInvoiceProvider with ChangeNotifier {
       } else {
         log('   ✅ لا يوجد دين متبقي، لم يتم تحديث الرصيد');
       }
+
+        return id;
+      });
 
       await refreshInvoices();
       return invoiceId;
@@ -418,8 +428,8 @@ class PurchaseInvoiceProvider with ChangeNotifier {
       log('🗑️ جاري حذف الفاتورة #$invoiceId');
       final db = await _dbHelper.db;
 
-      // أولاً: الحصول على معلومات الفاتورة
-      final invoice = await db.query(
+      await db.transaction((txn) async {
+      final invoice = await txn.query(
         'purchase_invoices',
         where: 'id = ?',
         whereArgs: [invoiceId],
@@ -429,20 +439,68 @@ class PurchaseInvoiceProvider with ChangeNotifier {
         throw Exception('الفاتورة غير موجودة');
       }
 
-      // ثانياً: حذف العناصر
-      await db.delete(
+      final supplierId = _safeInt(invoice.first['supplier_id']);
+      final remaining = _safeDouble(invoice.first['remaining_amount']);
+      final transactions = await txn.query('supplier_transactions', where: 'purchase_invoice_id = ?', whereArgs: [invoiceId]);
+      if (transactions.any((transaction) =>
+          transaction['type'] != 'purchase' && transaction['type'] != 'payment')) {
+        throw StateError('Cannot delete purchase invoice $invoiceId: it has linked supplier returns or payments.');
+      }
+      if (_safeDouble(invoice.first['paid_amount']) > 0 &&
+          transactions.where((transaction) => transaction['type'] == 'payment').isEmpty) {
+        throw StateError('Cannot delete purchase invoice $invoiceId: payment history is incomplete.');
+      }
+      final itemRows = await txn.query('purchase_items', where: 'purchase_id = ?', whereArgs: [invoiceId]);
+
+      for (final item in itemRows) {
+        final itemId = _safeInt(item['id']);
+        final productId = _safeInt(item['product_id']);
+        final itemQuantity = _safeDouble(item['quantity']);
+        final unitId = item['unit_id'] as int?;
+        double baseQuantity = itemQuantity;
+        if (unitId != null) {
+          final unit = await txn.query('product_units', columns: ['contain_qty'],
+              where: 'id = ?', whereArgs: [unitId], limit: 1);
+          if (unit.isNotEmpty) baseQuantity *= _safeDouble(unit.first['contain_qty']);
+        }
+        final batches = await txn.query('product_batches',
+            columns: ['id', 'remaining_quantity'],
+            where: 'purchase_item_id = ?', whereArgs: [itemId]);
+        if (batches.isNotEmpty) {
+          final available = batches.fold<double>(0, (sum, batch) => sum + _safeDouble(batch['remaining_quantity']));
+          final purchased = batches.fold<double>(0, (sum, batch) => sum + _safeDouble(batch['quantity']));
+          if (available + 0.000001 < purchased) {
+            throw StateError('Cannot delete purchase invoice $invoiceId: stock from it has already been sold or returned.');
+          }
+          for (final batch in batches) {
+            await txn.delete('product_batches', where: 'id = ?', whereArgs: [batch['id']]);
+          }
+        }
+        await txn.rawUpdate('UPDATE products SET quantity = MAX(0, quantity - ?) WHERE id = ?', [baseQuantity, productId]);
+        await txn.delete('purchase_items', where: 'id = ?', whereArgs: [itemId]);
+      }
+
+      await txn.delete('supplier_transactions',
+          where: 'purchase_invoice_id = ?', whereArgs: [invoiceId]);
+      if (remaining > 0) {
+        await txn.rawUpdate('''UPDATE supplier_balance
+          SET balance = MAX(0, balance - ?), last_updated = ? WHERE supplier_id = ?''',
+          [remaining, DateTime.now().toIso8601String(), supplierId]);
+      }
+      await txn.delete(
         'purchase_items',
         where: 'purchase_id = ?',
         whereArgs: [invoiceId],
       );
 
       // ثالثاً: حذف الفاتورة
-      await db.delete(
+      await txn.delete(
         'purchase_invoices',
         where: 'id = ?',
         whereArgs: [invoiceId],
       );
 
+      });
       log('✅ تم حذف الفاتورة #$invoiceId');
 
       // تحديث القائمة

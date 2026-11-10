@@ -262,9 +262,13 @@ final class LicenseStateManager {
                 validation.license!['licenseId']?.toString() ??
                 cache['licenseId']?.toString()
             ..['expiresAt'] = validation.license!['expiresAt']?.toString()
+            // `activatedAt` is the original local activation timestamp, not
+            // a field to refresh from a token returned/read during a later
+            // validation.  Some backends regenerate that claim, which would
+            // otherwise move the user's daily validation time on login.
             ..['activatedAt'] =
-                validation.license!['activatedAt']?.toString() ??
-                cache['activatedAt']?.toString()
+                cache['activatedAt']?.toString() ??
+                validation.license!['activatedAt']?.toString()
             // Freeze the daily slot when an older cache is first read.  The
             // server may refresh an issued-at field on every validation.
             ..['revalidationAnchorAt'] =

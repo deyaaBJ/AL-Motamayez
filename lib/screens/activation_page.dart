@@ -47,14 +47,55 @@ class _ActivationPageState extends State<ActivationPage> {
   bool get _canAttemptActivation =>
       _isRequestReadyForActivation || _hasActivationCode;
 
+  String? _normalizeRequestStatus(String? status) {
+    final normalized = status
+        ?.trim()
+        .toLowerCase()
+        .replaceAll('-', '_')
+        .replaceAll(' ', '_');
+    if (normalized == null || normalized.isEmpty) return null;
+    final statusParts = normalized.split('_');
+    if (statusParts.any(
+      (part) => const {
+        'reject',
+        'rejected',
+        'cancel',
+        'canceled',
+        'cancelled',
+        'decline',
+        'declined',
+        'deny',
+        'denied',
+      }.contains(part),
+    )) {
+      return 'rejected';
+    }
+    return normalized;
+  }
+
   bool _isInactiveRequestStatus(String? status) {
-    final normalized = status?.trim().toLowerCase();
+    final normalized = _normalizeRequestStatus(status);
     return normalized == 'rejected' ||
+        normalized == 'inactive' ||
         normalized == 'deactivated' ||
+        normalized == 'disabled' ||
         normalized == 'revoked' ||
         normalized == 'expired' ||
         normalized == 'device_changed' ||
         normalized == 'not_activated';
+  }
+
+  void _applyInactiveState(String status, {String? reason}) {
+    _statusTimer?.cancel();
+    _requestId = null;
+    _requestStatus = status;
+    _codeController.clear();
+    _isAssignedCodeLocked = false;
+    _error = null;
+    _info =
+        status == 'rejected'
+            ? _rejectionMessage(reason)
+            : (widget.initialMessage ?? 'يمكنك إرسال طلب جديد.');
   }
 
   @override
@@ -100,24 +141,44 @@ class _ActivationPageState extends State<ActivationPage> {
     return _normalizeText(raw);
   }
 
+  String _rejectionMessage(String? reason) {
+    final normalizedReason = reason?.trim();
+    if (normalizedReason != null && normalizedReason.isNotEmpty) {
+      return 'تم رفض الطلب: ${_normalizeText(normalizedReason)}';
+    }
+    return widget.renewalMode
+        ? 'تم رفض طلب التجديد، ويمكنك إرسال طلب جديد.'
+        : 'تم رفض طلب التفعيل، ويمكنك إرسال طلب جديد.';
+  }
+
   Future<void> _initializeActivationState() async {
     // نسح كل البيانات المحفوظة أولاً لـ fresh start
     final savedRequest = await _activationService.getSavedPendingRequest();
     final savedAssignedCode = savedRequest?['assignedCode']?.toString();
+    final savedStatus =
+        _normalizeRequestStatus(savedRequest?['status']?.toString());
+    final savedIsInactive =
+        savedStatus != null && _isInactiveRequestStatus(savedStatus);
 
     if (!mounted) return;
 
     setState(() {
-      _requestId = savedRequest?['requestId']?.toString();
-      _requestStatus = savedRequest?['status']?.toString() ?? 'idle';
+      _requestId =
+          savedIsInactive ? null : savedRequest?['requestId']?.toString();
+      _requestStatus = savedStatus ?? 'idle';
       // دائماً نسح الكود والـ locked status عند الفتح
       _codeController.clear();
       _isAssignedCodeLocked = false;
-      if (savedAssignedCode != null && savedAssignedCode.isNotEmpty) {
+      if (!savedIsInactive &&
+          savedAssignedCode != null &&
+          savedAssignedCode.isNotEmpty) {
         _applyAssignedCode(savedAssignedCode);
       }
       _error = null;
-      _info = widget.initialMessage;
+      _info =
+          savedStatus == 'rejected'
+              ? _rejectionMessage(null)
+              : widget.initialMessage;
     });
 
     final hasInternet = await _hasInternetConnection();
@@ -174,10 +235,22 @@ class _ActivationPageState extends State<ActivationPage> {
 
     final requestId = result['requestId']?.toString();
     final assignedCode = result['assignedCode']?.toString();
+    final status = _normalizeRequestStatus(result['status']?.toString());
+
+    if (status != null && _isInactiveRequestStatus(status)) {
+      setState(() {
+        _applyInactiveState(
+          status,
+          reason: result['rejectionReason']?.toString(),
+        );
+      });
+      return false;
+    }
+
     if (requestId != null && requestId.isNotEmpty) {
       setState(() {
         _requestId = requestId;
-        _requestStatus = result['status']?.toString() ?? _requestStatus;
+        _requestStatus = status ?? _requestStatus;
         _applyAssignedCode(assignedCode);
         _info = _messageOrDefault(
           result['message'],
@@ -192,22 +265,11 @@ class _ActivationPageState extends State<ActivationPage> {
       return false;
     }
 
-    final status = result['status']?.toString();
-    final shouldStayOnActivationPage =
-        status == 'offline' ||
-        status == 'endpoint_not_found' ||
-        status == 'not_activated' ||
-        status == 'expired' ||
-        status == 'revoked' ||
-        status == 'deactivated' ||
-        status == 'inactive' ||
-        status == 'disabled' ||
-        status == 'rejected' ||
-        status == 'device_changed' ||
-        status == 'multiple_devices_detected' ||
-        status == 'requires_manual_review';
-
-    if (result['success'] == false && !shouldStayOnActivationPage) {
+    if (result['success'] == false &&
+        status != 'offline' &&
+        status != 'endpoint_not_found' &&
+        status != 'multiple_devices_detected' &&
+        status != 'requires_manual_review') {
       setState(() {
         _info = widget.initialMessage;
       });
@@ -250,19 +312,19 @@ class _ActivationPageState extends State<ActivationPage> {
       _isAssignedCodeLocked = false;
     });
 
-    final activationStatus = await _activationService
-        .checkDeviceActivationOnServer();
+    final activationStatus =
+        await _activationService.checkDeviceActivationOnServer();
     if (!mounted) return;
 
-    final serverActivated = activationStatus['success'] == true &&
+    final serverActivated =
+        activationStatus['success'] == true &&
         activationStatus['activated'] == true;
-    final serverStatus = activationStatus['status']?.toString();
-    final isInactiveStatus = serverStatus == 'rejected' ||
-        serverStatus == 'deactivated' ||
-        serverStatus == 'revoked' ||
-        serverStatus == 'expired' ||
-        serverStatus == 'device_changed' ||
-        serverStatus == 'not_activated';
+    final serverStatus = _normalizeRequestStatus(
+      activationStatus['status']?.toString(),
+    );
+    final isInactiveStatus =
+        _isInactiveRequestStatus(serverStatus) ||
+        _isInactiveRequestStatus(_requestStatus);
 
     if (serverActivated) {
       setState(() {
@@ -313,7 +375,8 @@ class _ActivationPageState extends State<ActivationPage> {
       return;
     }
 
-    final status = result['status']?.toString() ?? 'pending';
+    final status =
+        _normalizeRequestStatus(result['status']?.toString()) ?? 'pending';
     final assignedCode = result['assignedCode']?.toString();
 
     setState(() {
@@ -356,6 +419,7 @@ class _ActivationPageState extends State<ActivationPage> {
     );
 
     if (!mounted) return;
+    if (_requestId != result['requestId']?.toString()) return;
 
     if (showLoader) {
       setState(() {
@@ -373,9 +437,17 @@ class _ActivationPageState extends State<ActivationPage> {
       return;
     }
 
-    final status = result['status']?.toString() ?? 'pending';
+    final status =
+        _normalizeRequestStatus(result['status']?.toString()) ?? 'pending';
     final assignedCode = result['assignedCode']?.toString();
     final rejectionReason = result['rejectionReason']?.toString();
+
+    if (_isInactiveRequestStatus(status)) {
+      setState(() {
+        _applyInactiveState(status, reason: rejectionReason);
+      });
+      return;
+    }
 
     setState(() {
       _requestStatus = status;
@@ -391,11 +463,6 @@ class _ActivationPageState extends State<ActivationPage> {
         _info = 'تمت الموافقة على الطلب. يمكنك الآن متابعة التفعيل.';
       } else if (status == 'pending') {
         _info = 'طلب التفعيل ما زال بانتظار الموافقة.';
-      } else if (status == 'rejected') {
-        _info =
-            rejectionReason != null && rejectionReason.isNotEmpty
-                ? 'تم رفض الطلب: ${_normalizeText(rejectionReason)}'
-                : 'تم رفض طلب التفعيل.';
       } else if (status == 'completed') {
         _info =
             assignedCode != null && assignedCode.isNotEmpty
@@ -409,16 +476,6 @@ class _ActivationPageState extends State<ActivationPage> {
       if (_hasActivationCode) {
         await _activate();
       }
-      return;
-    }
-
-    if (_isInactiveRequestStatus(status)) {
-      _statusTimer?.cancel();
-      setState(() {
-        _requestId = null;
-        _codeController.clear();
-        _isAssignedCodeLocked = false;
-      });
       return;
     }
 
@@ -506,10 +563,15 @@ class _ActivationPageState extends State<ActivationPage> {
       return 'جاري فحص التفعيل من السيرفر';
     }
 
+    if (_isInactiveRequestStatus(_requestStatus) &&
+        _requestStatus != 'rejected') {
+      return 'الطلب غير نشط، يمكنك إعادة إرساله';
+    }
+
     if (_requestStatus == 'completed') {
       return _hasActivationCode
-          ? 'Activation code received, ready to activate'
-          : 'Request approved, waiting for code';
+          ? 'تم استلام كود التفعيل، جاهز للتفعيل'
+          : 'تمت الموافقة على الطلب، بانتظار الكود';
     }
 
     switch (_requestStatus) {
@@ -559,7 +621,8 @@ class _ActivationPageState extends State<ActivationPage> {
 
           return false;
         },
-        bannerText: 'لا يوجد اتصال بالإنترنت حالياً. سيتم فحص التفعيل عند عودة الاتصال.',
+        bannerText:
+            'لا يوجد اتصال بالإنترنت حالياً. سيتم فحص التفعيل عند عودة الاتصال.',
       );
     }
 
@@ -588,12 +651,24 @@ class _ActivationPageState extends State<ActivationPage> {
         _requestStatus == 'approved' ||
         _requestStatus == 'completed' ||
         _hasActivationCode;
+    final isRejectedRequest = _isInactiveRequestStatus(_requestStatus);
+    final hasActiveRequest =
+        _requestId != null &&
+        (_requestStatus == 'pending' ||
+            _requestStatus == 'approved' ||
+            _requestStatus == 'completed');
     final canSendRequest =
-        !_sendingRequest &&
-        !_checkingServerActivation &&
-        _requestStatus != 'pending' &&
-        _requestStatus != 'approved' &&
-        _requestStatus != 'completed';
+        !_sendingRequest && !_checkingServerActivation && !hasActiveRequest;
+    final requestButtonLabel =
+        _requestStatus == 'rejected' || _isInactiveRequestStatus(_requestStatus)
+            ? widget.renewalMode
+                ? 'إرسال طلب تجديد'
+                : 'إرسال طلب تفعيل'
+            : _requestId == null
+            ? widget.renewalMode
+                ? 'إرسال طلب تجديد'
+                : 'إرسال طلب تفعيل'
+            : 'تم إرسال الطلب';
 
     return Scaffold(
       floatingActionButtonLocation: FloatingActionButtonLocation.endFloat,
@@ -675,35 +750,31 @@ class _ActivationPageState extends State<ActivationPage> {
                         ],
                       ),
                     ),
-                    const SizedBox(height: 16),
-                    SizedBox(
-                      height: 46,
-                      child: ElevatedButton.icon(
-                        onPressed: canSendRequest ? _sendRequest : null,
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: Colors.purple,
-                          foregroundColor: Colors.white,
-                        ),
-                        icon:
-                            _sendingRequest
-                                ? const SizedBox(
-                                  width: 18,
-                                  height: 18,
-                                  child: CircularProgressIndicator(
-                                    strokeWidth: 2,
-                                    color: Colors.white,
-                                  ),
-                                )
-                                : const Icon(Icons.send_rounded),
-                        label: Text(
-                          _requestId == null
-                              ? widget.renewalMode
-                                  ? 'إرسال طلب تجديد'
-                                  : 'إرسال طلب تفعيل'
-                              : 'تم إرسال الطلب',
+                    if (!isRejectedRequest) ...[
+                      const SizedBox(height: 16),
+                      SizedBox(
+                        height: 46,
+                        child: ElevatedButton.icon(
+                          onPressed: canSendRequest ? _sendRequest : null,
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: Colors.purple,
+                            foregroundColor: Colors.white,
+                          ),
+                          icon:
+                              _sendingRequest
+                                  ? const SizedBox(
+                                    width: 18,
+                                    height: 18,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      color: Colors.white,
+                                    ),
+                                  )
+                                  : const Icon(Icons.send_rounded),
+                          label: Text(requestButtonLabel),
                         ),
                       ),
-                    ),
+                    ],
                     const SizedBox(height: 10),
                     OutlinedButton.icon(
                       onPressed:
@@ -724,26 +795,28 @@ class _ActivationPageState extends State<ActivationPage> {
                               : const Icon(Icons.refresh),
                       label: const Text('تحديث حالة الطلب'),
                     ),
-                    const SizedBox(height: 20),
-                    TextField(
-                      controller: _codeController,
-                      enabled: canEnterCode && !_loading,
-                      readOnly: _isAssignedCodeLocked,
-                      obscureText: _isAssignedCodeLocked,
-                      decoration: InputDecoration(
-                        labelText: 'كود التفعيل',
-                        hintText:
-                            _isAssignedCodeLocked
-                                ? 'تم استلام الكود وهو مخفي ومحمي من التعديل'
-                                : canEnterCode
-                                ? 'أدخل الكود الذي وصلك من الإدارة'
-                                : 'أرسل الطلب أولًا ثم انتظر الموافقة',
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(8),
+                    if (!isRejectedRequest) ...[
+                      const SizedBox(height: 20),
+                      TextField(
+                        controller: _codeController,
+                        enabled: canEnterCode && !_loading,
+                        readOnly: _isAssignedCodeLocked,
+                        obscureText: _isAssignedCodeLocked,
+                        decoration: InputDecoration(
+                          labelText: 'كود التفعيل',
+                          hintText:
+                              _isAssignedCodeLocked
+                                  ? 'تم استلام الكود وهو مخفي ومحمي من التعديل'
+                                  : canEnterCode
+                                  ? 'أدخل الكود الذي وصلك من الإدارة'
+                                  : 'أرسل الطلب أولًا ثم انتظر الموافقة',
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(8),
+                          ),
                         ),
                       ),
-                    ),
-                    const SizedBox(height: 16),
+                      const SizedBox(height: 16),
+                    ],
                     if (_error != null)
                       Padding(
                         padding: const EdgeInsets.only(bottom: 12),
@@ -767,11 +840,13 @@ class _ActivationPageState extends State<ActivationPage> {
                       height: 46,
                       child: ElevatedButton(
                         onPressed:
-                            (_loading ||
-                                    _checkingServerActivation ||
-                                    !_canAttemptActivation)
+                            (_loading || _checkingServerActivation)
                                 ? null
-                                : _activate,
+                                : isRejectedRequest
+                                ? _sendRequest
+                                : _canAttemptActivation
+                                ? _activate
+                                : null,
                         style: ElevatedButton.styleFrom(
                           backgroundColor: Colors.green,
                           foregroundColor: Colors.white,
@@ -781,7 +856,11 @@ class _ActivationPageState extends State<ActivationPage> {
                                 ? const CircularProgressIndicator(
                                   color: Colors.white,
                                 )
-                                : const Text('تفعيل'),
+                                : Text(
+                                  isRejectedRequest
+                                      ? 'إعادة إرسال الطلب'
+                                      : 'تفعيل',
+                                ),
                       ),
                     ),
                   ],

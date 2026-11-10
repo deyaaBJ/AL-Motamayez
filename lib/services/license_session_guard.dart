@@ -14,12 +14,8 @@ class LicenseSessionGuard with WidgetsBindingObserver {
   LicenseSessionGuard._();
 
   static final LicenseSessionGuard instance = LicenseSessionGuard._();
-  static const Duration _warningLeadTime = Duration(minutes: 5);
-
   final ActivationService _activationService = ActivationService();
-  final ValueNotifier<LicenseSessionWarning?> warning = ValueNotifier(null);
   Timer? _timer;
-  Timer? _warningTimer;
   bool _checking = false;
   void start({
     required AuthProvider authProvider,
@@ -31,10 +27,7 @@ class LicenseSessionGuard with WidgetsBindingObserver {
 
   void stop() {
     _timer?.cancel();
-    _warningTimer?.cancel();
     _timer = null;
-    _warningTimer = null;
-    warning.value = null;
     _checking = false;
   }
 
@@ -73,7 +66,7 @@ class LicenseSessionGuard with WidgetsBindingObserver {
         (status != 'valid' && status != 'grace_period')) {
       print(
         '[LicenseSessionGuard] no valid activation; '
-        'no warning or validation timer will be scheduled. status: $status',
+        'no validation timer will be scheduled. status: $status',
       );
       return;
     }
@@ -94,11 +87,6 @@ class LicenseSessionGuard with WidgetsBindingObserver {
           licenseType == 'temporary'
               ? const Duration(days: 1)
               : const Duration(days: 1);
-      final fallbackDeadline = _LicenseSessionDeadline(
-        time: DateTime.now().add(interval),
-        type: _LicenseSessionDeadlineType.revalidation,
-      );
-      _scheduleWarning(deadline: fallbackDeadline, now: DateTime.now());
       _timer = Timer(interval, () {
         unawaited(
           _handleDueTime(authProvider: authProvider, navigator: navigator),
@@ -113,8 +101,6 @@ class LicenseSessionGuard with WidgetsBindingObserver {
         nextCheckAt.isAfter(now)
             ? nextCheckAt.difference(now)
             : const Duration(seconds: 1);
-
-    _scheduleWarning(deadline: deadline, now: now);
 
     _timer = Timer(delay, () {
       print(
@@ -133,33 +119,18 @@ class LicenseSessionGuard with WidgetsBindingObserver {
 
     final expiresAt = _parseDate(info['expires_at']);
     if (expiresAt != null) {
-      candidates.add(
-        _LicenseSessionDeadline(
-          time: expiresAt,
-          type: _LicenseSessionDeadlineType.expiration,
-        ),
-      );
+      candidates.add(_LicenseSessionDeadline(time: expiresAt));
     }
 
     if (status == 'grace_period') {
       final offlineGraceUntil = _parseDate(info['offline_grace_until']);
       if (offlineGraceUntil != null) {
-        candidates.add(
-          _LicenseSessionDeadline(
-            time: offlineGraceUntil,
-            type: _LicenseSessionDeadlineType.offlineGrace,
-          ),
-        );
+        candidates.add(_LicenseSessionDeadline(time: offlineGraceUntil));
       }
     } else {
       final nextRevalidationAt = _parseDate(info['next_revalidation_at']);
       if (nextRevalidationAt != null) {
-        candidates.add(
-          _LicenseSessionDeadline(
-            time: nextRevalidationAt,
-            type: _LicenseSessionDeadlineType.revalidation,
-          ),
-        );
+        candidates.add(_LicenseSessionDeadline(time: nextRevalidationAt));
       }
     }
 
@@ -168,58 +139,28 @@ class LicenseSessionGuard with WidgetsBindingObserver {
     return candidates.first;
   }
 
-  void _scheduleWarning({
-    required _LicenseSessionDeadline deadline,
-    required DateTime now,
-  }) {
-    _warningTimer?.cancel();
-    _warningTimer = null;
-    warning.value = null;
-
-    final warningAt = deadline.time.subtract(_warningLeadTime);
-    if (warningAt.isBefore(now) || warningAt.isAtSameMomentAs(now)) {
-      _showWarning(deadline);
-      return;
-    }
-
-    _warningTimer = Timer(warningAt.difference(now), () {
-      _showWarning(deadline);
-    });
-  }
-
-  void _showWarning(_LicenseSessionDeadline deadline) {
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      warning.value = LicenseSessionWarning(
-        title: deadline.warningTitle,
-        message: deadline.warningMessage,
-        deadline: deadline.time,
-      );
-    });
-  }
-
   DateTime? _parseDate(dynamic value) {
     final raw = value?.toString();
     if (raw == null || raw.isEmpty) return null;
     return DateTime.tryParse(raw);
   }
 
-  Future<void> _handleDueTime({
+  Future<bool> _handleDueTime({
     required AuthProvider authProvider,
     required NavigatorState navigator,
   }) async {
-    if (_checking || !authProvider.isLoggedIn) return;
+    if (_checking || !authProvider.isLoggedIn) return false;
 
-    print('[LicenseSessionGuard] starting required server validation at ${DateTime.now()}');
+    print(
+      '[LicenseSessionGuard] starting required server validation at ${DateTime.now()}',
+    );
 
     _checking = true;
-    _warningTimer?.cancel();
-    _warningTimer = null;
-    warning.value = null;
     try {
       final hasInternet = await _hasInternetConnection();
       if (!hasInternet) {
         _checking = false;
-        if (!navigator.mounted) return;
+        if (!navigator.mounted) return false;
         navigator.pushAndRemoveUntil(
           MaterialPageRoute(
             builder:
@@ -229,17 +170,23 @@ class LicenseSessionGuard with WidgetsBindingObserver {
                     if (!retryHasInternet) {
                       return false;
                     }
-                    await _handleDueTime(
+                    final validated = await _handleDueTime(
                       authProvider: authProvider,
                       navigator: navigator,
                     );
-                    return true;
+                    if (validated && navigator.mounted) {
+                      navigator.pushNamedAndRemoveUntil(
+                        '/home',
+                        (route) => false,
+                      );
+                    }
+                    return validated;
                   },
                 ),
           ),
           (route) => false,
         );
-        return;
+        return false;
       }
 
       // Never accept the local cache as the result of a scheduled check.
@@ -248,14 +195,14 @@ class LicenseSessionGuard with WidgetsBindingObserver {
         forceServerValidation: true,
       );
 
-      if (!authProvider.isLoggedIn) return;
+      if (!authProvider.isLoggedIn) return false;
 
       final status = info['status']?.toString();
       if ((status == 'valid' || status == 'grace_period') &&
           info['server_validated'] == true) {
         _checking = false;
         await _scheduleNext(authProvider: authProvider, navigator: navigator);
-        return;
+        return true;
       }
 
       // The service can return a local cache as a safe fallback after a
@@ -263,7 +210,7 @@ class LicenseSessionGuard with WidgetsBindingObserver {
       // the connection screen instead of treating it as an invalid license.
       if (status == 'valid' || status == 'grace_period') {
         _checking = false;
-        if (!navigator.mounted) return;
+        if (!navigator.mounted) return false;
         navigator.pushAndRemoveUntil(
           MaterialPageRoute(
             builder:
@@ -271,17 +218,23 @@ class LicenseSessionGuard with WidgetsBindingObserver {
                   onRetry: () async {
                     final retryHasInternet = await _hasInternetConnection();
                     if (!retryHasInternet) return false;
-                    await _handleDueTime(
+                    final validated = await _handleDueTime(
                       authProvider: authProvider,
                       navigator: navigator,
                     );
-                    return true;
+                    if (validated && navigator.mounted) {
+                      navigator.pushNamedAndRemoveUntil(
+                        '/home',
+                        (route) => false,
+                      );
+                    }
+                    return validated;
                   },
                 ),
           ),
           (route) => false,
         );
-        return;
+        return false;
       }
 
       await _endSession(
@@ -289,6 +242,7 @@ class LicenseSessionGuard with WidgetsBindingObserver {
         navigator: navigator,
         info: info,
       );
+      return false;
     } catch (error, stackTrace) {
       appLog(
         'License session guard failed.',
@@ -305,6 +259,7 @@ class LicenseSessionGuard with WidgetsBindingObserver {
           'signature_details': 'server_validation_failed',
         },
       );
+      return false;
     }
   }
 
@@ -359,44 +314,8 @@ class LicenseSessionGuard with WidgetsBindingObserver {
   }
 }
 
-class LicenseSessionWarning {
-  const LicenseSessionWarning({
-    required this.title,
-    required this.message,
-    required this.deadline,
-  });
-
-  final String title;
-  final String message;
-  final DateTime deadline;
-}
-
-enum _LicenseSessionDeadlineType { expiration, revalidation, offlineGrace }
-
 class _LicenseSessionDeadline {
-  const _LicenseSessionDeadline({required this.time, required this.type});
+  const _LicenseSessionDeadline({required this.time});
 
   final DateTime time;
-  final _LicenseSessionDeadlineType type;
-
-  String get warningTitle {
-    switch (type) {
-      case _LicenseSessionDeadlineType.expiration:
-        return 'تنبيه موعد الفحص';
-      case _LicenseSessionDeadlineType.revalidation:
-      case _LicenseSessionDeadlineType.offlineGrace:
-        return 'تنبيه موعد الفحص';
-    }
-  }
-
-  String get warningMessage {
-    switch (type) {
-      case _LicenseSessionDeadlineType.expiration:
-        return 'باقي 5 دقائق على انتهاء الاشتراك. احفظ عملك وجهز التجديد.';
-      case _LicenseSessionDeadlineType.revalidation:
-        return 'باقي 5 دقائق على موعد الفحص القادم قبل التفعيل. تأكد من وجود اتصال إذا كان الفحص يحتاج الإنترنت.';
-      case _LicenseSessionDeadlineType.offlineGrace:
-        return 'باقي 5 دقائق على موعد الفحص القادم قبل التفعيل. إذا رجع الاتصال سيكمل الفحص تلقائيًا.';
-    }
-  }
 }
